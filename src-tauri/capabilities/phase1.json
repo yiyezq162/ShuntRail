@@ -1,0 +1,19 @@
+{
+  "identifier": "main-phase1",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-get-app-status",
+    "allow-load-stations",
+    "allow-search-stations",
+    "allow-query-tickets",
+    "allow-load-sample-tickets",
+    "allow-sync-server-clock",
+    "allow-open-login-window",
+    "allow-sync-login-session",
+    "allow-logout-session",
+    "allow-subscribe-logs",
+    "allow-export-diagnostic-logs"
+  ]
+}

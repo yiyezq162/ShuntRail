@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ShuntRail Phase 0</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --paper: #eef1e9;
+      --panel: #fcfdf9;
+      --ink: #14251d;
+      --muted: #4a5d51;
+      --line: #ccd5c9;
+      --accent: #d9efad;
+      --green: #245c40;
+      --warning: #825016;
+      font: 16px/1.5 system-ui, -apple-system, sans-serif;
+      color: var(--ink);
+      background: var(--paper);
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    .shell { max-width: 75rem; margin: auto; padding: 1.5rem clamp(1rem, 3.5vw, 3rem) 2.5rem; }
+    header {
+      display: flex; justify-content: space-between; align-items: flex-end; flex-wrap: wrap;
+      gap: 1rem; border-bottom: 1px solid var(--line); padding-bottom: 1rem; margin-bottom: 1rem;
+    }
+    h1 { margin: 0; font-size: clamp(2rem, 5vw, 3.3rem); line-height: 1.05; letter-spacing: -.06em; }
+    h2 { font-size: 1.16rem; line-height: 1.25; letter-spacing: -.02em; margin: 0; }
+    p { margin: .45rem 0 0; color: var(--muted); }
+    .mono, .eyebrow, #environment, pre { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .eyebrow { display: block; color: var(--green); font-size: .75rem; font-weight: 700; letter-spacing: .12em; margin-bottom: .4rem; }
+    #environment { color: var(--green); font-size: .8rem; overflow-wrap: anywhere; }
+    #environment[data-warning="true"] { color: var(--warning); }
+    .cards { display: grid; gap: .85rem; }
+    @media (min-width: 740px) { .cards { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    section { border: 1px solid var(--line); border-radius: .75rem; min-width: 0; }
+    .probe { background: var(--panel); padding: 1rem; display: flex; flex-direction: column; }
+    .probe p { font-size: .92rem; }
+    .actions { display: flex; flex-wrap: wrap; gap: .5rem; padding-top: .9rem; margin-top: auto; }
+    button {
+      min-height: 2.75rem; padding: .45rem .72rem; font: 650 .86rem/1.25 system-ui;
+      border: 1px solid var(--line); border-radius: .42rem; color: var(--ink);
+      background: var(--panel); cursor: pointer;
+    }
+    button.primary { background: var(--accent); border-color: #b4ca87; }
+    button:hover:not(:disabled) { background: #e5ebdc; border-color: #8fa38c; }
+    button:focus-visible { outline: 3px solid var(--green); outline-offset: 2px; }
+    button:disabled { opacity: .52; cursor: default; }
+    details { margin-top: .45rem; }
+    summary { color: var(--warning); font-size: .85rem; cursor: pointer; padding: .25rem 0; }
+    details .actions { padding-top: .5rem; }
+    .state { margin-left: .35rem; font-size: .75rem; color: var(--green); white-space: nowrap; }
+    .state[data-status="taken_over"] { color: var(--warning); }
+    .log { margin-top: 1rem; overflow: hidden; background: #15271e; color: #ebf4e7; border-color: #15271e; }
+    .log h2 { padding: .85rem 1rem; border-bottom: 1px solid #3c5144; }
+    pre { margin: 0; padding: .9rem 1rem; min-height: 5rem; max-height: 19rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: .8rem; line-height: 1.55; }
+  </style>
+</head>
+<body>
+  <main class="shell">
+    <header>
+      <div>
+        <span class="eyebrow">PHASE 0 · DESKTOP PROBES</span>
+        <h1>ShuntRail</h1>
+      </div>
+      <output id="environment" role="status">Reading environment…</output>
+    </header>
+
+    <div class="cards">
+      <section class="probe">
+        <h2>Login cookie extraction</h2>
+        <p>Open the login fixture, then extract metadata to confirm its HttpOnly cookie and WebView user agent.</p>
+        <div class="actions">
+          <button id="login-local" class="primary">Open local login</button>
+          <button id="extract">Extract cookies</button>
+        </div>
+        <details>
+          <summary>Live 12306 actions</summary>
+          <div class="actions">
+            <button id="login-12306">Open 12306 login</button>
+            <button id="check-user">Extract and POST checkUser</button>
+          </div>
+        </details>
+      </section>
+
+      <section class="probe">
+        <h2>Pay profile and cookie handoff</h2>
+        <p>Open the profile before and after relaunch to compare the timestamp and incoming cookie names. Local handoff verifies the existing pay marker.</p>
+        <div class="actions">
+          <button id="pay-profile" class="primary">Open profile check</button>
+          <button id="handoff-local">Run local handoff</button>
+        </div>
+        <details>
+          <summary>Live 12306 actions</summary>
+          <div class="actions">
+            <button id="pay-12306">Open 12306 orders</button>
+            <button id="handoff-12306">Handoff and open orders</button>
+          </div>
+        </details>
+      </section>
+
+      <section class="probe">
+        <h2>Risk takeover <span class="state mono" id="monitor" role="status">Idle</span></h2>
+        <p>Open the mock cashier, start the monitor, then trigger a risk in Pay. Use the cashier’s IPC button to test remote access.</p>
+        <div class="actions">
+          <button id="pay-risk" class="primary">Open risk demo</button>
+          <button id="start-monitor">Start monitor</button>
+          <button id="stop-monitor" disabled>Stop monitor</button>
+        </div>
+      </section>
+
+      <section class="probe">
+        <h2>OS credential store</h2>
+        <p>Write, read, compare and delete a temporary credential. The log shows status and elapsed time.</p>
+        <div class="actions">
+          <button id="keychain" class="primary">Run round trip</button>
+        </div>
+      </section>
+    </div>
+
+    <section class="log" aria-labelledby="log-heading">
+      <h2 id="log-heading">Redacted diagnostic log</h2>
+      <pre id="log" role="log" aria-live="polite" tabindex="0"></pre>
+    </section>
+  </main>
+  <script>
+    const invoke = (command, args) => window.__TAURI_INTERNALS__.invoke(command, args);
+    const byId = id => document.getElementById(id);
+    const logNode = byId('log');
+    const pending = new Set();
+
+    function log(label, data) {
+      const entry = document.createElement('div');
+      const time = new Date().toLocaleTimeString();
+      entry.textContent = '[' + time + '] ' + label +
+        (data == null ? '' : '\n' + (typeof data === 'string' ? data : JSON.stringify(data, null, 2)));
+      logNode.prepend(entry);
+      if (logNode.childElementCount > 60) logNode.lastElementChild.remove();
+    }
+
+    let monitor = { generation: -1, status: 'idle' };
+    function syncMonitorButtons() {
+      byId('start-monitor').disabled = pending.has('start-monitor') || monitor.status !== 'idle';
+      byId('stop-monitor').disabled = pending.has('stop-monitor') || monitor.status !== 'monitoring';
+    }
+
+    function updateMonitor(snapshot) {
+      if (snapshot.generation < monitor.generation) return;
+      if (snapshot.generation > monitor.generation || snapshot.status !== monitor.status) {
+        const pill = byId('monitor');
+        pill.dataset.status = snapshot.status;
+        pill.textContent = {
+          idle: 'Idle', monitoring: 'Monitoring', taken_over: 'Taken over',
+        }[snapshot.status];
+        if (snapshot.status !== 'idle' || monitor.generation !== -1) {
+          log('Pay monitor', snapshot);
+        }
+      }
+      monitor = snapshot;
+      syncMonitorButtons();
+    }
+
+    function bind(id, label, command, args, onSuccess) {
+      const button = byId(id);
+      button.addEventListener('click', async () => {
+        pending.add(id);
+        button.disabled = true;
+        button.setAttribute('aria-busy', 'true');
+        try {
+          const result = await invoke(command, args);
+          if (onSuccess) onSuccess(result);
+          else log(label, result);
+        } catch (error) {
+          log(label + ' failed', String(error));
+        } finally {
+          pending.delete(id);
+          button.disabled = false;
+          button.removeAttribute('aria-busy');
+          syncMonitorButtons();
+        }
+      });
+    }
+
+    bind('login-local', 'Local login opened', 'open_login_probe_window', { mode: 'local' });
+    bind('login-12306', '12306 login opened', 'open_login_probe_window', { mode: '12306' });
+    bind('extract', 'Login cookie metadata', 'extract_login_cookies', { verify12306CheckUser: false });
+    bind('check-user', '12306 checkUser result', 'extract_login_cookies', { verify12306CheckUser: true });
+    bind('pay-profile', 'Profile check opened', 'open_pay_window', { mode: 'profile_check' });
+    bind('handoff-local', 'Local cookie handoff', 'handoff_login_to_pay', { mode: 'local' });
+    bind('pay-12306', '12306 orders opened', 'open_pay_window', { mode: '12306_order' });
+    bind('handoff-12306', '12306 cookie handoff', 'handoff_login_to_pay', { mode: '12306' });
+    bind('pay-risk', 'Risk demo opened', 'open_pay_window', { mode: 'risk_demo' });
+    bind('start-monitor', 'Start monitor', 'start_pay_risk_monitor', undefined, updateMonitor);
+    bind('stop-monitor', 'Stop monitor', 'stop_pay_risk_monitor', undefined, updateMonitor);
+    bind('keychain', 'Credential round trip', 'test_keychain_roundtrip');
+
+    async function initialize() {
+      const environment = byId('environment');
+      try {
+        const result = await invoke('get_env_diagnostics');
+        const support = result.profile_support;
+        const fallback = result.stable_loopback_origin ? '' : ' (temporary port)';
+        environment.textContent = support.platform + ' ' + (support.version ?? 'unknown') + ' · ' +
+          result.loopback_origin + fallback;
+        environment.dataset.warning = String(!support.supported || !result.stable_loopback_origin);
+        log('Environment', result);
+        const refreshMonitor = async () => {
+          try {
+            updateMonitor(await invoke('get_pay_monitor_status'));
+          } catch (error) {
+            log('Monitor status failed', String(error));
+            return;
+          }
+          if (monitor.status !== 'taken_over') setTimeout(refreshMonitor, 450);
+        };
+        refreshMonitor();
+      } catch (error) {
+        environment.textContent = 'Environment diagnostics failed';
+        environment.dataset.warning = 'true';
+        log('Environment', String(error));
+      }
+    }
+
+    initialize();
+  </script>
+</body>
+</html>

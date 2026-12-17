@@ -1,0 +1,10 @@
+[package]
+name = "core-model"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+serde.workspace = true
+specta.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true

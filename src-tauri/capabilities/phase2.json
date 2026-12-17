@@ -1,0 +1,21 @@
+{
+  "identifier": "main-phase2",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-fetch-passengers",
+    "allow-get-cached-passengers",
+    "allow-query-train-stops",
+    "allow-list-tasks",
+    "allow-create-task",
+    "allow-update-task",
+    "allow-delete-task",
+    "allow-start-task",
+    "allow-stop-task",
+    "allow-stop-all-tasks",
+    "allow-list-order-intents",
+    "allow-reconcile-unknown-orders",
+    "allow-query-unpaid-orders"
+  ]
+}

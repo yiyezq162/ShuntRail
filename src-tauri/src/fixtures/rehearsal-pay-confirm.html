@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>离线演练 · 12306 网上支付</title>
+<main>
+  <h1>12306 网上支付</h1>
+  <p>模拟订单 MOCK20261202 · 待支付 ¥9.00</p>
+  <button id="pay" type="button">网上支付</button>
+  <form id="checkout" method="post" target="_blank" action="/mock-cashier/rehearsal/epay__SCENARIO_QUERY__">
+    <input type="hidden" name="order" value="MOCK20261202">
+  </form>
+  <section class="pop-box" role="dialog" aria-modal="true" hidden>
+    <h2>铁路乘意险</h2>
+    <p>是否购买铁路意外险？</p>
+    <button type="button">购买乘意险 ¥3</button>
+    <button type="submit" form="checkout">暂不购买</button>
+  </section>
+</main>
+<script>
+document.getElementById("pay").addEventListener("click", () => {
+  document.querySelector("[role=dialog]").hidden = false;
+});
+</script>
+</html>

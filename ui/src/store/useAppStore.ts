@@ -1,0 +1,1994 @@
+import { create } from "zustand";
+import type {
+  AlternativeGroup,
+  AppStatusSnapshot_Serialize,
+  AutoPaySettings_Deserialize,
+  AutoPaySettings_Serialize,
+  CdnDiscoveryReport,
+  CdnPoolStatus_Serialize,
+  CdnProbeReport,
+  EnvDiagnostics_Serialize,
+  KeychainReport,
+  LogEntry,
+  MultiStationStrategy_Serialize,
+  NotifyDispatchReport_Serialize,
+  NotifySecretsStatus,
+  NotifySettings_Deserialize,
+  NotifySettings_Serialize,
+  OrderIntent_Serialize,
+  PartialSubmitPolicy_Serialize,
+  Passenger,
+  PayCredentialsStatus_Serialize,
+  PayEnvCheckReport,
+  PayOrderTarget_Deserialize,
+  PaySessionSnapshot_Serialize,
+  PayWarmupStatus_Serialize,
+  PostPayCheckOutcome,
+  PurposeCode,
+  ReconcileOutcome_Serialize,
+  SeatInventory,
+  SeatType,
+  Station,
+  StationExtensionCandidate_Serialize,
+  TaskConfig_Deserialize,
+  TaskRecord_Serialize,
+  TrainTicket,
+  UnpaidOrder_Serialize,
+  WaitlistConfig_Serialize,
+} from "../bindings";
+import {
+  formatIpcError,
+  ipcCheckPayEnvironment,
+  ipcClearNotifySecret,
+  ipcCreateAlternativeGroup,
+  ipcCreateTask,
+  ipcDeleteAlternativeGroup,
+  ipcDeletePayCredentials,
+  ipcDeleteTask,
+  ipcDismissCancelledOrder,
+  ipcDismissPayTakeover,
+  ipcDiscoverCdnNodes,
+  ipcExportDiagnosticLogs,
+  ipcFetchPassengers,
+  ipcFocusPayWindow,
+  ipcGetAppStatus,
+  ipcGetAutoPaySettings,
+  ipcGetCachedPassengers,
+  ipcGetCdnStatus,
+  ipcGetEnvDiagnostics,
+  ipcGetNotifySecretsStatus,
+  ipcGetNotifySettings,
+  ipcGetPayCredentialsStatus,
+  ipcGetPaySessionSnapshot,
+  ipcGetPayWarmupStatus,
+  ipcListAlternativeGroups,
+  ipcListOrderIntents,
+  ipcListTasks,
+  ipcLoadSampleTickets,
+  ipcLoadStations,
+  ipcLogoutSession,
+  ipcOpenLoginWindow,
+  ipcOpenPayWarmupWindow,
+  ipcOpenPayWindow,
+  ipcProbeCdnNodes,
+  ipcQueryTickets,
+  ipcQueryUnpaidOrders,
+  ipcReconcileUnknownOrders,
+  ipcRefreshCdnPool,
+  ipcResetCdnBreakers,
+  ipcRunMockCashierPayTest,
+  ipcRunOfflineRehearsal,
+  ipcSaveAutoPaySettings,
+  ipcSaveNotifySettings,
+  ipcSavePayCredentials,
+  ipcSetCdnEnabled,
+  ipcStartAutoPayForOrder,
+  ipcStartTask,
+  ipcStopAllTasks,
+  ipcStopTask,
+  ipcSubscribeLogs,
+  ipcSyncLoginSession,
+  ipcSyncServerClock,
+  ipcTestKeychainRoundtrip,
+  ipcTestNotifyChannels,
+  ipcTriggerManualPayTakeover,
+  ipcUpdateTask,
+  ipcVerifyPostPayOrder,
+  isTauriRuntime,
+} from "../lib/ipc";
+import type { LogLevelFilter } from "../lib/logMap";
+import {
+  addDaysFromTodayCst,
+  clampDateToCstToday,
+  getTomorrowDateString,
+  getTrainSelectionKey,
+  isBeyondPresaleWindow,
+  shiftDateString,
+  type TimeWindowFilter,
+  type TrainTypeCategory,
+} from "../lib/utils";
+
+const MAX_LOG_ENTRIES = 500;
+const MAX_TOAST_QUEUE = 12;
+const THEME_STORAGE_KEY = "shuntrail-theme";
+
+export type ThemeMode = "light" | "dark";
+export type PrimaryViewId = "tickets" | "tasks" | "autopay" | "settings";
+export type ToastTone = "error" | "warn" | "success" | "info";
+
+export interface ToastItem {
+  id: string;
+  tone: ToastTone;
+  message: string;
+  createdAt: number;
+}
+
+let toastSeq = 0;
+let ticketQuerySeq = 0;
+let taskStateSeq = 0;
+let payStateSeq = 0;
+
+function shouldApplyPaySession(
+  current: PaySessionSnapshot_Serialize | null,
+  next: PaySessionSnapshot_Serialize,
+): boolean {
+  if (!current) return true;
+  if (next.generation > current.generation) return true;
+  if (next.generation < current.generation) return false;
+  return next.updated_at_ms >= current.updated_at_ms;
+}
+
+const LOGIN_WINDOW_GRACE_MS = 2500;
+const LOGIN_WAIT_TIMEOUT_MS = 3 * 60 * 1000;
+
+function shouldClearLoginWaiting(
+  waitingSince: number | null,
+  session: { logged_in: boolean; login_window_open: boolean },
+): boolean {
+  if (waitingSince === null) return false;
+  if (session.logged_in) return true;
+  const elapsedMs = Date.now() - waitingSince;
+  if (elapsedMs > LOGIN_WAIT_TIMEOUT_MS) return true;
+  return elapsedMs > LOGIN_WINDOW_GRACE_MS && !session.login_window_open;
+}
+function makeToast(tone: ToastTone, message: string): ToastItem {
+  toastSeq += 1;
+  return {
+    id: `toast-${Date.now()}-${toastSeq}`,
+    tone,
+    message,
+    createdAt: Date.now(),
+  };
+}
+
+function appendToastBounded(existing: ToastItem[], next: ToastItem): ToastItem[] {
+  const deduped = existing.filter(
+    (item) => !(item.tone === next.tone && item.message === next.message),
+  );
+  const combined = [...deduped, next];
+  if (combined.length <= MAX_TOAST_QUEUE) return combined;
+  return combined.slice(combined.length - MAX_TOAST_QUEUE);
+}
+
+export type SeatColumnId =
+  | "second_class"
+  | "first_class"
+  | "no_seat"
+  | "business_premier"
+  | "soft_first_sleeper"
+  | "hard_second_sleeper"
+  | "hard_seat"
+  | "soft_seat"
+  | "deluxe_soft_sleeper";
+
+export interface SeatColumnSpec {
+  id: SeatColumnId;
+  fields: ReadonlyArray<keyof SeatInventory>;
+  seatTypes: ReadonlyArray<SeatType>;
+}
+
+export const SEAT_COLUMN_SPECS: ReadonlyArray<SeatColumnSpec> = [
+  { id: "second_class", fields: ["second_class"], seatTypes: ["SecondClass"] },
+  { id: "first_class", fields: ["first_class"], seatTypes: ["FirstClass"] },
+  { id: "no_seat", fields: ["no_seat"], seatTypes: ["NoSeat"] },
+  {
+    id: "business_premier",
+    fields: ["business_class", "premier_class"],
+    seatTypes: ["BusinessClass", "PremierClass"],
+  },
+  {
+    id: "soft_first_sleeper",
+    fields: ["soft_sleeper", "first_class_sleeper"],
+    seatTypes: ["SoftSleeper", "FirstClassSleeper"],
+  },
+  {
+    id: "hard_second_sleeper",
+    fields: ["hard_sleeper", "second_class_sleeper"],
+    seatTypes: ["HardSleeper", "SecondClassSleeper"],
+  },
+  { id: "hard_seat", fields: ["hard_seat"], seatTypes: ["HardSeat"] },
+  { id: "soft_seat", fields: ["soft_seat"], seatTypes: ["SoftSeat"] },
+  {
+    id: "deluxe_soft_sleeper",
+    fields: ["deluxe_soft_sleeper"],
+    seatTypes: ["DeluxeSoftSleeper"],
+  },
+];
+
+const CORE_SEAT_COLUMN_IDS: ReadonlyArray<SeatColumnId> = [
+  "second_class",
+  "first_class",
+  "no_seat",
+  "business_premier",
+];
+
+export function getVisibleSeatColumnIds(
+  trains: ReadonlyArray<TrainTicket>,
+  showAllSeatColumns: boolean,
+): SeatColumnId[] {
+  if (showAllSeatColumns || trains.length === 0) {
+    return SEAT_COLUMN_SPECS.map((spec) => spec.id);
+  }
+  const visible = SEAT_COLUMN_SPECS.filter((spec) =>
+    trains.some(
+      (train) =>
+        spec.fields.some((field) => train.seats[field] !== "None") ||
+        spec.seatTypes.some((seatType) =>
+          train.supported_seats.includes(seatType),
+        ),
+    ),
+  ).map((spec) => spec.id);
+
+  return visible.length > 0 ? visible : [...CORE_SEAT_COLUMN_IDS];
+}
+
+const DEFAULT_FROM_STATION: Station = {
+  name: "北京",
+  telecode: "BJP",
+  phonetic_full: "beijing",
+  phonetic_initials: "bj",
+  code: "BJP",
+};
+
+const DEFAULT_TO_STATION: Station = {
+  name: "上海",
+  telecode: "SHH",
+  phonetic_full: "shanghai",
+  phonetic_initials: "sh",
+  code: "SHH",
+};
+
+function getInitialTheme(): ThemeMode {
+  if (typeof document === "undefined") return "light";
+  return document.documentElement.classList.contains("dark") ? "dark" : "light";
+}
+
+function applyThemeToDom(theme: ThemeMode): void {
+  if (typeof document === "undefined") return;
+  document.documentElement.classList.toggle("dark", theme === "dark");
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, theme);
+  } catch {
+    // Ignore storage quota or sandbox errors
+  }
+}
+
+function mergeLogsBounded(existing: LogEntry[], incoming: LogEntry[]): LogEntry[] {
+  if (incoming.length === 0) return existing;
+  const seen = new Set<number>();
+  for (const item of existing) {
+    seen.add(item.id);
+  }
+  const appended: LogEntry[] = [];
+  for (const item of incoming) {
+    if (!seen.has(item.id)) {
+      seen.add(item.id);
+      appended.push(item);
+    }
+  }
+  if (appended.length === 0) return existing;
+  const combined = [...existing, ...appended];
+  if (combined.length <= MAX_LOG_ENTRIES) {
+    return combined;
+  }
+  return combined.slice(combined.length - MAX_LOG_ENTRIES);
+}
+
+// Batched log ingestion buffer decoupled from React render frequency
+let pendingLogs: LogEntry[] = [];
+let flushRafId: number | null = null;
+let flushTimerId: number | null = null;
+
+function scheduleLogFlush(flushFn: () => void): void {
+  if (flushRafId !== null || flushTimerId !== null) return;
+  if (
+    typeof window !== "undefined" &&
+    typeof window.requestAnimationFrame === "function"
+  ) {
+    flushRafId = window.requestAnimationFrame(() => {
+      flushRafId = null;
+      if (flushTimerId !== null) {
+        window.clearTimeout(flushTimerId);
+        flushTimerId = null;
+      }
+      flushFn();
+    });
+    // Fallback if window is hidden/throttled so RAF pauses
+    flushTimerId = window.setTimeout(() => {
+      flushTimerId = null;
+      if (flushRafId !== null) {
+        window.cancelAnimationFrame(flushRafId);
+        flushRafId = null;
+      }
+      flushFn();
+    }, 64);
+  } else {
+    flushTimerId = setTimeout(() => {
+      flushTimerId = null;
+      flushFn();
+    }, 50) as unknown as number;
+  }
+}
+
+export interface AppStoreState {
+  theme: ThemeMode;
+  isTauri: boolean;
+  initialized: boolean;
+  toasts: ToastItem[];
+
+  appStatus: AppStatusSnapshot_Serialize | null;
+  clockSyncing: boolean;
+  sessionBusy: boolean;
+  stationsLoading: boolean;
+
+  fromStation: Station;
+  toStation: Station;
+  trainDate: string;
+  purposeCode: PurposeCode;
+
+  queryLoading: boolean;
+  sampleLoading: boolean;
+  trains: TrainTicket[];
+  referenceSourceDate: string | null;
+  lastQueryPath: string | null;
+  lastElapsedMs: number | null;
+  lastIsSample: boolean;
+  lastServerTimeMs: number | null;
+
+  trainTypes: TrainTypeCategory[];
+  trainCodeFilter: string;
+  timeWindow: TimeWindowFilter;
+  onlyAvailable: boolean;
+  onlyWaitlist: boolean;
+  exactStationsOnly: boolean;
+  showAllSeatColumns: boolean;
+
+  selectedTrains: Record<string, TrainTicket>;
+  selectedSeats: SeatType[];
+
+  // Phase 2: Passengers, Tasks, Order Intents & Reconciliation
+  passengers: Passenger[];
+  passengersLoading: boolean;
+  tasks: TaskRecord_Serialize[];
+  tasksLoading: boolean;
+  taskMutationId: string | null;
+  orderIntents: OrderIntent_Serialize[];
+  intentsLoading: boolean;
+  reconciling: boolean;
+  lastReconcileOutcome: ReconcileOutcome_Serialize | null;
+  unpaidOrders: UnpaidOrder_Serialize[];
+  unpaidOrdersLoading: boolean;
+  unpaidOrdersQueried: boolean;
+
+  // Phase 3: Alternative Groups, Waitlist/Multi-Station Defaults, Partial Submit & Multi-Channel Notify
+  alternativeGroups: AlternativeGroup[];
+  groupsLoading: boolean;
+  groupMutationBusy: boolean;
+  defaultWaitlistConfig: WaitlistConfig_Serialize;
+  defaultMultiStation: MultiStationStrategy_Serialize;
+  defaultPartialSubmit: PartialSubmitPolicy_Serialize;
+  notifySettings: NotifySettings_Serialize | null;
+  notifySecretsStatus: NotifySecretsStatus | null;
+  notifySecretClearing: string | null;
+  notifyLoading: boolean;
+  notifySaving: boolean;
+  notifyTesting: boolean;
+  lastNotifyReport: NotifyDispatchReport_Serialize | null;
+
+  // Phase 4: Auto-Pay, Keyring Credentials & Takeover Flow
+  autoPaySettings: AutoPaySettings_Serialize | null;
+  autoPaySaving: boolean;
+  payCredentialsStatus: PayCredentialsStatus_Serialize | null;
+  payCredentialsBusy: boolean;
+  payEnvCheckReport: PayEnvCheckReport | null;
+  payEnvChecking: boolean;
+  paySession: PaySessionSnapshot_Serialize | null;
+  payWarmupStatus: PayWarmupStatus_Serialize | null;
+  payActionBusy: boolean;
+  lastPostPayOutcome: PostPayCheckOutcome | null;
+  postPayChecking: boolean;
+
+  // Phase 5: CDN Shunt Pool
+  cdnStatus: CdnPoolStatus_Serialize | null;
+  cdnBusy: boolean;
+  lastCdnDiscovery: CdnDiscoveryReport | null;
+  lastCdnProbe: CdnProbeReport | null;
+
+  activeView: PrimaryViewId;
+  createTaskModalOpen: boolean;
+  loginWaitingSinceMs: number | null;
+  logDockOpen: boolean;
+
+  envDiagnostics: EnvDiagnostics_Serialize | null;
+  keychainReport: KeychainReport | null;
+  diagnosticsBusy: boolean;
+
+  logs: LogEntry[];
+  logLevelFilter: LogLevelFilter;
+  logAutoScroll: boolean;
+
+  toggleTheme: () => void;
+  pushToast: (tone: ToastTone, message: string) => void;
+  dismissToast: (id: string) => void;
+
+  initializeApp: () => Promise<void>;
+  refreshAppStatus: () => Promise<void>;
+  pollStartupAndLoginStatus: () => Promise<void>;
+  clearLoginWaiting: () => void;
+  syncClock: () => Promise<void>;
+  openLoginWindow: () => Promise<void>;
+  syncLoginSession: () => Promise<void>;
+  logoutSession: () => Promise<void>;
+  loadStations: (forceRefresh: boolean) => Promise<void>;
+
+  setFromStation: (station: Station) => void;
+  setToStation: (station: Station) => void;
+  swapStations: () => void;
+  setTrainDate: (date: string) => void;
+  stepTrainDate: (deltaDays: number) => void;
+  setPurposeCode: (code: PurposeCode) => void;
+
+  queryTickets: () => Promise<void>;
+  queryReferenceTickets: () => Promise<void>;
+  loadSampleTickets: (count?: number) => Promise<void>;
+
+  toggleTrainType: (cat: TrainTypeCategory) => void;
+  setTrainCodeFilter: (value: string) => void;
+  setTimeWindow: (windowFilter: TimeWindowFilter) => void;
+  setOnlyAvailable: (value: boolean) => void;
+  setOnlyWaitlist: (value: boolean) => void;
+  setExactStationsOnly: (value: boolean) => void;
+  toggleShowAllSeatColumns: () => void;
+  resetFilters: () => void;
+
+  toggleTrainSelection: (train: TrainTicket) => void;
+  setTrainsSelected: (trains: TrainTicket[], selected: boolean) => void;
+  removeTrainSelection: (key: string) => void;
+  clearTrainSelection: () => void;
+  toggleSeat: (seat: SeatType) => void;
+
+  fetchPassengers: () => Promise<void>;
+  loadCachedPassengers: () => Promise<void>;
+  refreshTasks: () => Promise<void>;
+  refreshOrderIntents: (limit?: number) => Promise<void>;
+  refreshPhase2State: (intentLimit?: number) => Promise<void>;
+  pollMonitoringState: () => Promise<void>;
+  createTask: (
+    config: TaskConfig_Deserialize,
+  ) => Promise<{ task: TaskRecord_Serialize | null; error: string | null }>;
+  updateTask: (
+    taskId: string,
+    config: TaskConfig_Deserialize,
+  ) => Promise<TaskRecord_Serialize | null>;
+  deleteTask: (taskId: string) => Promise<void>;
+  startTask: (taskId: string) => Promise<string | null>;
+  stopTask: (taskId: string) => Promise<void>;
+  stopAllTasks: () => Promise<void>;
+  reconcileUnknownOrders: (accountId?: string | null) => Promise<void>;
+  queryUnpaidOrders: () => Promise<void>;
+  dismissReconcileOutcome: () => void;
+
+  refreshAlternativeGroups: () => Promise<void>;
+  createAlternativeGroup: (
+    name: string,
+    stopSiblingsOnLock: boolean,
+    stopSiblingsOnWaitlist: boolean,
+  ) => Promise<AlternativeGroup | null>;
+  deleteAlternativeGroup: (groupId: string) => Promise<void>;
+
+  setDefaultWaitlistConfig: (patch: Partial<WaitlistConfig_Serialize>) => void;
+  setDefaultMultiStation: (patch: Partial<MultiStationStrategy_Serialize>) => void;
+  addStationExtension: (candidate: StationExtensionCandidate_Serialize) => void;
+  removeStationExtension: (index: number) => void;
+  setDefaultPartialSubmit: (patch: Partial<PartialSubmitPolicy_Serialize>) => void;
+
+  loadNotifySettings: () => Promise<void>;
+  saveNotifySettings: (settings: NotifySettings_Deserialize) => Promise<boolean>;
+  refreshNotifySecretsStatus: () => Promise<void>;
+  clearNotifySecret: (channel: string) => Promise<void>;
+  testNotifyChannels: (settings: NotifySettings_Deserialize) => Promise<void>;
+  clearNotifyReport: () => void;
+
+  refreshCdnStatus: () => Promise<void>;
+  refreshCdnPool: () => Promise<void>;
+  setCdnEnabled: (enabled: boolean) => Promise<void>;
+  discoverCdnNodes: () => Promise<void>;
+  probeCdnNodes: () => Promise<void>;
+  resetCdnBreakers: () => Promise<void>;
+
+  loadAutoPaySettings: () => Promise<void>;
+  saveAutoPaySettings: (settings: AutoPaySettings_Deserialize) => Promise<void>;
+  refreshPayCredentialsStatus: () => Promise<void>;
+  savePayCredentials: (alipayAccount: string, payPassword: string) => Promise<boolean>;
+  deletePayCredentials: () => Promise<void>;
+  checkPayEnvironment: () => Promise<void>;
+  refreshPaySessionSnapshot: () => Promise<void>;
+  refreshPayWarmupStatus: () => Promise<void>;
+  startAutoPayForOrder: (target: PayOrderTarget_Deserialize) => Promise<void>;
+  runMockCashierPayTest: (simulateRisk: string | null) => Promise<void>;
+  runOfflineRehearsal: (scenario?: "full_flow" | "sms_takeover") => Promise<void>;
+  openPayWarmupWindow: () => Promise<void>;
+  triggerManualPayTakeover: (reason: string | null) => Promise<void>;
+  dismissPayTakeover: () => Promise<void>;
+  focusPayWindow: () => Promise<void>;
+  verifyPostPayOrder: (orderNo: string) => Promise<void>;
+  dismissCancelledOrder: (taskId: string, orderNo: string) => Promise<void>;
+  dismissPostPayOutcome: () => void;
+
+  setActiveView: (view: PrimaryViewId) => void;
+  openCreateTaskModal: () => void;
+  closeCreateTaskModal: () => void;
+  setLogDockOpen: (open: boolean) => void;
+
+  fetchEnvDiagnostics: () => Promise<void>;
+  runKeychainRoundtrip: () => Promise<void>;
+  openPayDemoWindow: (mode?: string) => Promise<void>;
+
+  enqueueLog: (entry: LogEntry) => void;
+  clearLogs: () => void;
+  exportDiagnosticLogs: () => Promise<string | null>;
+  setLogLevelFilter: (filter: LogLevelFilter) => void;
+  setLogAutoScroll: (enabled: boolean) => void;
+}
+
+export const useAppStore = create<AppStoreState>((set, get) => ({
+  theme: getInitialTheme(),
+  isTauri: isTauriRuntime(),
+  initialized: false,
+  toasts: [],
+
+  appStatus: null,
+  clockSyncing: false,
+  sessionBusy: false,
+  stationsLoading: false,
+
+  fromStation: DEFAULT_FROM_STATION,
+  toStation: DEFAULT_TO_STATION,
+  trainDate: getTomorrowDateString(),
+  purposeCode: "Adult",
+
+  queryLoading: false,
+  sampleLoading: false,
+  trains: [],
+  referenceSourceDate: null,
+  lastQueryPath: null,
+  lastElapsedMs: null,
+  lastIsSample: false,
+  lastServerTimeMs: null,
+
+  trainTypes: [],
+  trainCodeFilter: "",
+  timeWindow: "ALL",
+  onlyAvailable: false,
+  onlyWaitlist: false,
+  exactStationsOnly: false,
+  showAllSeatColumns: false,
+
+  selectedTrains: {},
+  selectedSeats: ["SecondClass", "FirstClass"],
+
+  passengers: [],
+  passengersLoading: false,
+  tasks: [],
+  tasksLoading: false,
+  taskMutationId: null,
+  orderIntents: [],
+  intentsLoading: false,
+  reconciling: false,
+  lastReconcileOutcome: null,
+  unpaidOrders: [],
+  unpaidOrdersLoading: false,
+  unpaidOrdersQueried: false,
+
+  alternativeGroups: [],
+  groupsLoading: false,
+  groupMutationBusy: false,
+  defaultWaitlistConfig: {
+    enabled: false,
+    coordination: "NormalFirstFallbackWaitlist",
+    max_prepay_yuan: null,
+    deadline_minutes_before_departure: 120,
+    accept_new_train: false,
+  },
+  defaultMultiStation: {
+    enabled: false,
+    max_extra_cost_yuan: 80,
+    extensions: [],
+  },
+  defaultPartialSubmit: {
+    enabled: false,
+    min_passengers: 1,
+  },
+  notifySettings: null,
+  notifySecretsStatus: null,
+  notifySecretClearing: null,
+  notifyLoading: false,
+  notifySaving: false,
+  notifyTesting: false,
+  lastNotifyReport: null,
+
+  autoPaySettings: null,
+  autoPaySaving: false,
+  payCredentialsStatus: null,
+  payCredentialsBusy: false,
+  payEnvCheckReport: null,
+  payEnvChecking: false,
+  paySession: null,
+  payWarmupStatus: null,
+  payActionBusy: false,
+  lastPostPayOutcome: null,
+  postPayChecking: false,
+
+  cdnStatus: null,
+  cdnBusy: false,
+  lastCdnDiscovery: null,
+  lastCdnProbe: null,
+
+  activeView: "tickets",
+  createTaskModalOpen: false,
+  loginWaitingSinceMs: null,
+  logDockOpen: true,
+
+  envDiagnostics: null,
+  keychainReport: null,
+  diagnosticsBusy: false,
+
+  logs: [],
+  logLevelFilter: "ALL",
+  logAutoScroll: true,
+
+  toggleTheme: () => {
+    const next: ThemeMode = get().theme === "dark" ? "light" : "dark";
+    applyThemeToDom(next);
+    set({ theme: next });
+  },
+
+  pushToast: (tone, message) =>
+    set((state) => ({
+      toasts: appendToastBounded(state.toasts, makeToast(tone, message)),
+    })),
+  dismissToast: (id) =>
+    set((state) => ({
+      toasts: state.toasts.filter((item) => item.id !== id),
+    })),
+
+  initializeApp: async () => {
+    if (get().initialized) return;
+    set({ initialized: true });
+
+    if (!isTauriRuntime()) {
+      set({ isTauri: false });
+      get().pushToast(
+        "error",
+        "当前处于浏览器静态预览模式（未检测到 Tauri 运行时），实时 IPC 指令不可用。",
+      );
+      return;
+    }
+
+    set({ isTauri: true });
+
+    try {
+      const initialLogs = await ipcSubscribeLogs((entry) => {
+        get().enqueueLog(entry);
+      });
+      set((state) => ({
+        logs: mergeLogsBounded(state.logs, initialLogs),
+      }));
+    } catch (error) {
+      get().pushToast("error", `日志流订阅失败: ${formatIpcError(error)}`);
+    }
+
+    try {
+      const snapshot = await ipcGetAppStatus();
+      set({
+        appStatus: snapshot,
+        lastQueryPath: snapshot.query_path,
+      });
+    } catch (error) {
+      get().pushToast("error", `获取应用状态失败: ${formatIpcError(error)}`);
+    }
+
+    // Load persisted tasks, order history, alternative groups, notify, auto-pay, CDN state,
+    // upfront pay credentials status (consolidated single Keychain prompt) & cached passengers.
+    await Promise.allSettled([
+      get().refreshPhase2State(20),
+      get().refreshAlternativeGroups(),
+      get().loadNotifySettings(),
+      get().loadAutoPaySettings(),
+      get().refreshPayCredentialsStatus(),
+      get().refreshPaySessionSnapshot(),
+      get().refreshPayWarmupStatus(),
+      get().refreshCdnStatus(),
+      get().loadCachedPassengers(),
+    ]);
+
+    set({ stationsLoading: true });
+    try {
+      const count = await ipcLoadStations(false);
+      set((state) => ({
+        appStatus: state.appStatus
+          ? { ...state.appStatus, station_count: count }
+          : state.appStatus,
+      }));
+    } catch (error) {
+      get().pushToast("error", `加载站点库失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ stationsLoading: false });
+    }
+  },
+
+  refreshAppStatus: async () => {
+    try {
+      const wasLoggedIn = get().appStatus?.session.logged_in ?? false;
+      const snapshot = await ipcGetAppStatus();
+      const clearWaiting = shouldClearLoginWaiting(
+        get().loginWaitingSinceMs,
+        snapshot.session,
+      );
+      set({
+        appStatus: snapshot,
+        lastQueryPath: snapshot.query_path ?? get().lastQueryPath,
+        ...(clearWaiting ? { loginWaitingSinceMs: null } : {}),
+      });
+      if (!wasLoggedIn && snapshot.session.logged_in && get().passengers.length === 0) {
+        void get().fetchPassengers();
+      }
+    } catch (error) {
+      get().pushToast("error", `刷新状态失败: ${formatIpcError(error)}`);
+    }
+  },
+
+  pollStartupAndLoginStatus: async () => {
+    if (!isTauriRuntime()) return;
+    const wasLoggedIn = get().appStatus?.session.logged_in ?? false;
+    const [statusRes, cdnRes] = await Promise.allSettled([
+      ipcGetAppStatus(),
+      ipcGetCdnStatus(),
+    ]);
+    if (statusRes.status === "fulfilled") {
+      const snapshot = statusRes.value;
+      const nowLoggedIn = snapshot.session.logged_in;
+      const clearWaiting = shouldClearLoginWaiting(
+        get().loginWaitingSinceMs,
+        snapshot.session,
+      );
+      set({
+        appStatus: snapshot,
+        lastQueryPath: snapshot.query_path ?? get().lastQueryPath,
+        ...(clearWaiting ? { loginWaitingSinceMs: null } : {}),
+      });
+      if (!wasLoggedIn && nowLoggedIn) {
+        if (get().passengers.length === 0) {
+          void get().fetchPassengers();
+        }
+        void get().refreshPayCredentialsStatus();
+      }
+    }
+    if (cdnRes.status === "fulfilled") {
+      set({ cdnStatus: cdnRes.value });
+    }
+  },
+
+  clearLoginWaiting: () => set({ loginWaitingSinceMs: null }),
+
+  syncClock: async () => {
+    if (get().clockSyncing) return;
+    set({ clockSyncing: true });
+    try {
+      const clock = await ipcSyncServerClock();
+      set((state) => ({
+        appStatus: state.appStatus ? { ...state.appStatus, clock } : state.appStatus,
+      }));
+    } catch (error) {
+      get().pushToast("error", `12306 校时失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ clockSyncing: false });
+    }
+  },
+
+  openLoginWindow: async () => {
+    set({ sessionBusy: true });
+    try {
+      await ipcOpenLoginWindow();
+      set({ loginWaitingSinceMs: Date.now() });
+    } catch (error) {
+      get().pushToast("error", `打开登录窗口失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ sessionBusy: false });
+    }
+  },
+
+  syncLoginSession: async () => {
+    if (get().sessionBusy) return;
+    set({ sessionBusy: true });
+    try {
+      const wasLoggedIn = get().appStatus?.session.logged_in ?? false;
+      const session = await ipcSyncLoginSession();
+      set((state) => ({
+        appStatus: state.appStatus ? { ...state.appStatus, session } : state.appStatus,
+      }));
+      if (!wasLoggedIn && session.logged_in) {
+        if (get().passengers.length === 0) {
+          void get().fetchPassengers();
+        }
+        void get().refreshPayCredentialsStatus();
+      }
+    } catch (error) {
+      get().pushToast("error", `同步登录态失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ sessionBusy: false });
+    }
+  },
+
+  logoutSession: async () => {
+    if (get().sessionBusy) return;
+    set({ sessionBusy: true });
+    try {
+      const session = await ipcLogoutSession();
+      set((state) => ({
+        appStatus: state.appStatus ? { ...state.appStatus, session } : state.appStatus,
+      }));
+    } catch (error) {
+      get().pushToast("error", `退出会话失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ sessionBusy: false });
+    }
+  },
+
+  loadStations: async (forceRefresh: boolean) => {
+    if (get().stationsLoading) return;
+    set({ stationsLoading: true });
+    try {
+      const count = await ipcLoadStations(forceRefresh);
+      set((state) => ({
+        appStatus: state.appStatus
+          ? { ...state.appStatus, station_count: count }
+          : state.appStatus,
+      }));
+    } catch (error) {
+      get().pushToast("error", `刷新站点库失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ stationsLoading: false });
+    }
+  },
+
+  setFromStation: (station) => {
+    ticketQuerySeq += 1;
+    set({
+      fromStation: station,
+      selectedTrains: {},
+      referenceSourceDate: null,
+      queryLoading: false,
+    });
+  },
+  setToStation: (station) => {
+    ticketQuerySeq += 1;
+    set({
+      toStation: station,
+      selectedTrains: {},
+      referenceSourceDate: null,
+      queryLoading: false,
+    });
+  },
+  swapStations: () =>
+    set((state) => {
+      ticketQuerySeq += 1;
+      return {
+        fromStation: state.toStation,
+        toStation: state.fromStation,
+        selectedTrains: {},
+        referenceSourceDate: null,
+        queryLoading: false,
+      };
+    }),
+  setTrainDate: (trainDate) => {
+    ticketQuerySeq += 1;
+    set({
+      trainDate: clampDateToCstToday(trainDate),
+      referenceSourceDate: null,
+      queryLoading: false,
+    });
+  },
+  stepTrainDate: (deltaDays) =>
+    set((state) => {
+      ticketQuerySeq += 1;
+      return {
+        trainDate: shiftDateString(state.trainDate, deltaDays),
+        referenceSourceDate: null,
+        queryLoading: false,
+      };
+    }),
+  setPurposeCode: (purposeCode) => {
+    ticketQuerySeq += 1;
+    set({ purposeCode, queryLoading: false });
+  },
+
+  queryTickets: async () => {
+    if (get().queryLoading) return;
+    const seq = ++ticketQuerySeq;
+    const { fromStation, toStation, trainDate, purposeCode } = get();
+    if (isBeyondPresaleWindow(trainDate)) {
+      set({
+        trains: [],
+        referenceSourceDate: null,
+        lastElapsedMs: null,
+        lastIsSample: false,
+        lastServerTimeMs: null,
+      });
+      return;
+    }
+    set({ queryLoading: true, referenceSourceDate: null });
+    try {
+      const result = await ipcQueryTickets({
+        train_date: trainDate,
+        from_station: fromStation.telecode,
+        to_station: toStation.telecode,
+        purpose_code: purposeCode,
+      });
+      if (seq !== ticketQuerySeq) return;
+      set((state) => ({
+        trains: result.trains,
+        referenceSourceDate: null,
+        lastQueryPath: result.query_path,
+        lastElapsedMs: result.elapsed_ms,
+        lastIsSample: result.is_sample,
+        lastServerTimeMs: result.server_time_ms,
+        appStatus: state.appStatus
+          ? { ...state.appStatus, query_path: result.query_path }
+          : state.appStatus,
+      }));
+    } catch (error) {
+      if (seq !== ticketQuerySeq) return;
+      get().pushToast("error", `余票查询失败: ${formatIpcError(error)}`);
+    } finally {
+      if (seq === ticketQuerySeq) {
+        set({ queryLoading: false });
+      }
+    }
+  },
+
+  queryReferenceTickets: async () => {
+    if (get().queryLoading) return;
+    const seq = ++ticketQuerySeq;
+    const { fromStation, toStation, purposeCode } = get();
+    const day15 = addDaysFromTodayCst(14);
+    const day14 = addDaysFromTodayCst(13);
+    set({ queryLoading: true });
+    try {
+      let refDate = day15;
+      let result = await ipcQueryTickets({
+        train_date: day15,
+        from_station: fromStation.telecode,
+        to_station: toStation.telecode,
+        purpose_code: purposeCode,
+      });
+      if (seq !== ticketQuerySeq) return;
+
+      if (
+        result.trains.length === 0 ||
+        result.trains.every((t) => t.not_on_sale)
+      ) {
+        const fallbackResult = await ipcQueryTickets({
+          train_date: day14,
+          from_station: fromStation.telecode,
+          to_station: toStation.telecode,
+          purpose_code: purposeCode,
+        });
+        if (seq !== ticketQuerySeq) return;
+        if (fallbackResult.trains.length > 0) {
+          refDate = day14;
+          result = fallbackResult;
+        }
+      }
+
+      set((state) => ({
+        trains: result.trains,
+        referenceSourceDate: refDate,
+        lastQueryPath: result.query_path,
+        lastElapsedMs: result.elapsed_ms,
+        lastIsSample: result.is_sample,
+        lastServerTimeMs: result.server_time_ms,
+        appStatus: state.appStatus
+          ? { ...state.appStatus, query_path: result.query_path }
+          : state.appStatus,
+      }));
+      get().pushToast(
+        "info",
+        `已加载 ${refDate} 参考车次，可勾选后创建预约任务`,
+      );
+    } catch (error) {
+      if (seq !== ticketQuerySeq) return;
+      get().pushToast("error", `加载参考车次失败: ${formatIpcError(error)}`);
+    } finally {
+      if (seq === ticketQuerySeq) {
+        set({ queryLoading: false });
+      }
+    }
+  },
+
+  loadSampleTickets: async (count = 120) => {
+    if (get().sampleLoading) return;
+    const seq = ++ticketQuerySeq;
+    const { trainDate } = get();
+    set({ sampleLoading: true });
+    try {
+      const result = await ipcLoadSampleTickets(trainDate, count);
+      if (seq !== ticketQuerySeq) return;
+      set({
+        trains: result.trains,
+        referenceSourceDate: null,
+        lastQueryPath: result.query_path,
+        lastElapsedMs: result.elapsed_ms,
+        lastIsSample: result.is_sample,
+        lastServerTimeMs: result.server_time_ms,
+      });
+    } catch (error) {
+      if (seq !== ticketQuerySeq) return;
+      get().pushToast("error", `加载离线样本失败: ${formatIpcError(error)}`);
+    } finally {
+      if (seq === ticketQuerySeq) {
+        set({ sampleLoading: false });
+      }
+    }
+  },
+
+  toggleTrainType: (cat) =>
+    set((state) => {
+      const exists = state.trainTypes.includes(cat);
+      return {
+        trainTypes: exists
+          ? state.trainTypes.filter((item) => item !== cat)
+          : [...state.trainTypes, cat],
+      };
+    }),
+  setTrainCodeFilter: (trainCodeFilter) => set({ trainCodeFilter }),
+  setTimeWindow: (timeWindow) => set({ timeWindow }),
+  setOnlyAvailable: (onlyAvailable) => set({ onlyAvailable }),
+  setOnlyWaitlist: (onlyWaitlist) => set({ onlyWaitlist }),
+  setExactStationsOnly: (exactStationsOnly) => set({ exactStationsOnly }),
+  toggleShowAllSeatColumns: () =>
+    set((state) => ({ showAllSeatColumns: !state.showAllSeatColumns })),
+  resetFilters: () =>
+    set({
+      trainTypes: [],
+      trainCodeFilter: "",
+      timeWindow: "ALL",
+      onlyAvailable: false,
+      onlyWaitlist: false,
+      exactStationsOnly: false,
+    }),
+
+  toggleTrainSelection: (train) =>
+    set((state) => {
+      const key = getTrainSelectionKey(train);
+      const next = { ...state.selectedTrains };
+      if (next[key]) {
+        delete next[key];
+      } else {
+        next[key] = train;
+      }
+      return { selectedTrains: next };
+    }),
+
+  setTrainsSelected: (trains, selected) =>
+    set((state) => {
+      const next = { ...state.selectedTrains };
+      for (const train of trains) {
+        const key = getTrainSelectionKey(train);
+        if (selected) {
+          next[key] = train;
+        } else {
+          delete next[key];
+        }
+      }
+      return { selectedTrains: next };
+    }),
+
+  removeTrainSelection: (key) =>
+    set((state) => {
+      const next = { ...state.selectedTrains };
+      delete next[key];
+      return { selectedTrains: next };
+    }),
+
+  clearTrainSelection: () => set({ selectedTrains: {} }),
+
+  toggleSeat: (seat) =>
+    set((state) => {
+      const exists = state.selectedSeats.includes(seat);
+      return {
+        selectedSeats: exists
+          ? state.selectedSeats.filter((item) => item !== seat)
+          : [...state.selectedSeats, seat],
+      };
+    }),
+
+  fetchPassengers: async () => {
+    if (get().passengersLoading) return;
+    set({ passengersLoading: true });
+    try {
+      const passengers = await ipcFetchPassengers();
+      set({ passengers });
+    } catch (error) {
+      get().pushToast("error", `拉取乘车人失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ passengersLoading: false });
+    }
+  },
+
+  loadCachedPassengers: async () => {
+    if (!isTauriRuntime() || get().passengers.length > 0) return;
+    try {
+      const cached = await ipcGetCachedPassengers();
+      if (cached.length > 0 && get().passengers.length === 0) {
+        set({ passengers: cached });
+      }
+    } catch {
+      // Quietly ignore empty/unavailable cached passenger store
+    }
+  },
+
+  refreshTasks: async () => {
+    const seq = taskStateSeq;
+    set({ tasksLoading: true });
+    try {
+      const tasks = await ipcListTasks();
+      if (seq !== taskStateSeq) return;
+      set({ tasks });
+    } catch (error) {
+      get().pushToast("error", `获取任务列表失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ tasksLoading: false });
+    }
+  },
+
+  refreshOrderIntents: async (limit = 30) => {
+    const seq = taskStateSeq;
+    set({ intentsLoading: true });
+    try {
+      const orderIntents = await ipcListOrderIntents(limit);
+      if (seq !== taskStateSeq) return;
+      set({ orderIntents });
+    } catch (error) {
+      get().pushToast("error", `获取下单记录失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ intentsLoading: false });
+    }
+  },
+
+  refreshPhase2State: async (intentLimit = 20) => {
+    const seq = taskStateSeq;
+    const [tasksRes, intentsRes] = await Promise.allSettled([
+      ipcListTasks(),
+      ipcListOrderIntents(intentLimit),
+    ]);
+    if (seq !== taskStateSeq) return;
+    if (tasksRes.status === "fulfilled") {
+      set({ tasks: tasksRes.value });
+    } else {
+      get().pushToast("error", `加载任务列表失败: ${formatIpcError(tasksRes.reason)}`);
+    }
+    if (intentsRes.status === "fulfilled") {
+      set({ orderIntents: intentsRes.value });
+    } else {
+      get().pushToast("error", `加载下单记录失败: ${formatIpcError(intentsRes.reason)}`);
+    }
+  },
+
+  pollMonitoringState: async () => {
+    if (!isTauriRuntime()) return;
+    const seq = taskStateSeq;
+    const [tasksRes, intentsRes, statusRes] = await Promise.allSettled([
+      ipcListTasks(),
+      ipcListOrderIntents(20),
+      ipcGetAppStatus(),
+    ]);
+    set((state) => {
+      if (seq !== taskStateSeq) {
+        return {
+          appStatus:
+            statusRes.status === "fulfilled" ? statusRes.value : state.appStatus,
+        };
+      }
+      return {
+        tasks: tasksRes.status === "fulfilled" ? tasksRes.value : state.tasks,
+        orderIntents:
+          intentsRes.status === "fulfilled" ? intentsRes.value : state.orderIntents,
+        appStatus:
+          statusRes.status === "fulfilled" ? statusRes.value : state.appStatus,
+      };
+    });
+  },
+
+  createTask: async (config) => {
+    if (get().taskMutationId !== null) {
+      return { task: null, error: "当前有其他任务操作正在进行，请稍候重试" };
+    }
+    taskStateSeq += 1;
+    set({ taskMutationId: "__create__" });
+    try {
+      const created = await ipcCreateTask(config);
+      await Promise.allSettled([get().refreshPhase2State(20), get().refreshAppStatus()]);
+      get().pushToast("success", `已创建任务「${created.config.name}」`);
+      return { task: created, error: null };
+    } catch (error) {
+      const message = `创建任务失败: ${formatIpcError(error)}`;
+      return { task: null, error: message };
+    } finally {
+      set({ taskMutationId: null });
+    }
+  },
+
+  updateTask: async (taskId, config) => {
+    if (get().taskMutationId !== null) return null;
+    taskStateSeq += 1;
+    set({ taskMutationId: taskId });
+    try {
+      const updated = await ipcUpdateTask(taskId, config);
+      await get().refreshTasks();
+      return updated;
+    } catch (error) {
+      get().pushToast("error", `更新任务失败: ${formatIpcError(error)}`);
+      return null;
+    } finally {
+      set({ taskMutationId: null });
+    }
+  },
+
+  deleteTask: async (taskId) => {
+    if (get().taskMutationId !== null) return;
+    taskStateSeq += 1;
+    set({ taskMutationId: taskId });
+    try {
+      await ipcDeleteTask(taskId);
+      await Promise.allSettled([get().refreshPhase2State(20), get().refreshAppStatus()]);
+    } catch (error) {
+      get().pushToast("error", `删除任务失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ taskMutationId: null });
+    }
+  },
+
+  startTask: async (taskId) => {
+    if (get().taskMutationId !== null) {
+      return "当前有其他任务操作正在进行，请稍候重试";
+    }
+    taskStateSeq += 1;
+    set({ taskMutationId: taskId });
+    try {
+      await ipcStartTask(taskId);
+      await Promise.allSettled([get().refreshPhase2State(20), get().refreshAppStatus()]);
+      return null;
+    } catch (error) {
+      const message = `启动任务失败: ${formatIpcError(error)}`;
+      get().pushToast("error", message);
+      return message;
+    } finally {
+      set({ taskMutationId: null });
+    }
+  },
+
+  stopTask: async (taskId) => {
+    if (get().taskMutationId !== null) return;
+    taskStateSeq += 1;
+    set({ taskMutationId: taskId });
+    try {
+      await ipcStopTask(taskId);
+      await Promise.allSettled([get().refreshPhase2State(20), get().refreshAppStatus()]);
+    } catch (error) {
+      get().pushToast("error", `停止任务失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ taskMutationId: null });
+    }
+  },
+
+  stopAllTasks: async () => {
+    if (get().taskMutationId !== null) return;
+    taskStateSeq += 1;
+    set({ taskMutationId: "__stop_all__" });
+    try {
+      const stoppedCount = await ipcStopAllTasks();
+      await Promise.allSettled([get().refreshPhase2State(20), get().refreshAppStatus()]);
+      get().pushToast(
+        "info",
+        stoppedCount > 0
+          ? `已一键停止 ${stoppedCount} 个运行中的抢票任务`
+          : "当前无运行中的监控任务",
+      );
+    } catch (error) {
+      get().pushToast("error", `一键停止失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ taskMutationId: null });
+    }
+  },
+
+  reconcileUnknownOrders: async (accountId = null) => {
+    if (get().reconciling) return;
+    taskStateSeq += 1;
+    set({ reconciling: true });
+    try {
+      const outcome = await ipcReconcileUnknownOrders(accountId);
+      set((state) => ({
+        lastReconcileOutcome: outcome,
+        unpaidOrders:
+          outcome.resolved_orders.length > 0
+            ? outcome.resolved_orders
+            : state.unpaidOrders,
+        unpaidOrdersQueried:
+          outcome.resolved_orders.length > 0 ? true : state.unpaidOrdersQueried,
+      }));
+      get().pushToast(
+        "info",
+        outcome.resolved_orders.length > 0
+          ? `已刷新订单状态：发现 ${outcome.resolved_orders.length} 笔待支付订单`
+          : "订单状态已刷新：当前无待确认订单",
+      );
+      await Promise.allSettled([get().refreshPhase2State(30), get().refreshAppStatus()]);
+    } catch (error) {
+      get().pushToast("error", `刷新 12306 订单状态失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ reconciling: false });
+    }
+  },
+
+  queryUnpaidOrders: async () => {
+    if (get().unpaidOrdersLoading) return;
+    set({ unpaidOrdersLoading: true });
+    try {
+      const unpaidOrders = await ipcQueryUnpaidOrders();
+      set({
+        unpaidOrders,
+        unpaidOrdersQueried: true,
+      });
+      get().pushToast(
+        "info",
+        unpaidOrders.length > 0
+          ? `查询到 ${unpaidOrders.length} 笔 12306 未完成订单，请及时前往支付`
+          : "当前没有 12306 未完成订单",
+      );
+    } catch (error) {
+      get().pushToast("error", `查询未完成订单失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ unpaidOrdersLoading: false });
+    }
+  },
+
+  dismissReconcileOutcome: () => set({ lastReconcileOutcome: null }),
+
+  refreshAlternativeGroups: async () => {
+    set({ groupsLoading: true });
+    try {
+      const alternativeGroups = await ipcListAlternativeGroups();
+      set({ alternativeGroups });
+    } catch (error) {
+      get().pushToast("error", `加载替代组失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ groupsLoading: false });
+    }
+  },
+
+  createAlternativeGroup: async (
+    name,
+    stopSiblingsOnLock,
+    stopSiblingsOnWaitlist,
+  ) => {
+    if (get().groupMutationBusy) return null;
+    const trimmed = name.trim();
+    if (!trimmed) return null;
+    set({ groupMutationBusy: true });
+    try {
+      const created = await ipcCreateAlternativeGroup(
+        trimmed,
+        stopSiblingsOnLock,
+        stopSiblingsOnWaitlist,
+      );
+      await get().refreshAlternativeGroups();
+      get().pushToast("success", `已创建替代组「${created.name}」`);
+      return created;
+    } catch (error) {
+      get().pushToast("error", `创建替代组失败: ${formatIpcError(error)}`);
+      return null;
+    } finally {
+      set({ groupMutationBusy: false });
+    }
+  },
+
+  deleteAlternativeGroup: async (groupId) => {
+    if (get().groupMutationBusy) return;
+    set({ groupMutationBusy: true });
+    try {
+      await ipcDeleteAlternativeGroup(groupId);
+      await Promise.allSettled([
+        get().refreshAlternativeGroups(),
+        get().refreshTasks(),
+      ]);
+    } catch (error) {
+      get().pushToast("error", `删除替代组失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ groupMutationBusy: false });
+    }
+  },
+
+  setDefaultWaitlistConfig: (patch) =>
+    set((state) => ({
+      defaultWaitlistConfig: { ...state.defaultWaitlistConfig, ...patch },
+    })),
+
+  setDefaultMultiStation: (patch) =>
+    set((state) => ({
+      defaultMultiStation: { ...state.defaultMultiStation, ...patch },
+    })),
+
+  addStationExtension: (candidate) =>
+    set((state) => ({
+      defaultMultiStation: {
+        ...state.defaultMultiStation,
+        extensions: [...state.defaultMultiStation.extensions, candidate],
+      },
+    })),
+
+  removeStationExtension: (index) =>
+    set((state) => ({
+      defaultMultiStation: {
+        ...state.defaultMultiStation,
+        extensions: state.defaultMultiStation.extensions.filter(
+          (_, idx) => idx !== index,
+        ),
+      },
+    })),
+
+  setDefaultPartialSubmit: (patch) =>
+    set((state) => ({
+      defaultPartialSubmit: { ...state.defaultPartialSubmit, ...patch },
+    })),
+
+  loadNotifySettings: async () => {
+    set({ notifyLoading: true });
+    try {
+      const notifySettings = await ipcGetNotifySettings();
+      set({ notifySettings });
+    } catch (error) {
+      get().pushToast("error", `加载通知配置失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ notifyLoading: false });
+    }
+  },
+
+  saveNotifySettings: async (settings) => {
+    if (get().notifySaving) return false;
+    set({ notifySaving: true });
+    try {
+      const saved = await ipcSaveNotifySettings(settings);
+      set({ notifySettings: saved });
+      get().pushToast("success", "已保存多渠道通知配置");
+      await get().refreshNotifySecretsStatus();
+      return true;
+    } catch (error) {
+      get().pushToast("error", `保存通知配置失败: ${formatIpcError(error)}`);
+      return false;
+    } finally {
+      set({ notifySaving: false });
+    }
+  },
+
+  refreshNotifySecretsStatus: async () => {
+    try {
+      const notifySecretsStatus = await ipcGetNotifySecretsStatus();
+      set({ notifySecretsStatus });
+    } catch (error) {
+      get().pushToast("error", `获取通知密钥状态失败: ${formatIpcError(error)}`);
+    }
+  },
+
+  clearNotifySecret: async (channel) => {
+    if (get().notifySecretClearing !== null) return;
+    set({ notifySecretClearing: channel });
+    try {
+      const notifySecretsStatus = await ipcClearNotifySecret(channel);
+      set({ notifySecretsStatus });
+      get().pushToast("success", `已从系统钥匙串清除 ${channel} 凭据`);
+    } catch (error) {
+      get().pushToast("error", `清除通知凭据失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ notifySecretClearing: null });
+    }
+  },
+
+  testNotifyChannels: async (settings) => {
+    if (get().notifyTesting) return;
+    set({ notifyTesting: true });
+    try {
+      const report = await ipcTestNotifyChannels(settings);
+      set({ lastNotifyReport: report });
+      const okCount = report.results.filter((r) => r.ok).length;
+      get().pushToast(
+        okCount === report.results.length ? "success" : "info",
+        `通知测试完成：${okCount}/${report.results.length} 个通道成功`,
+      );
+    } catch (error) {
+      get().pushToast("error", `测试通知通道失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ notifyTesting: false });
+    }
+  },
+
+  clearNotifyReport: () => set({ lastNotifyReport: null }),
+
+  loadAutoPaySettings: async () => {
+    try {
+      const autoPaySettings = await ipcGetAutoPaySettings();
+      set({ autoPaySettings });
+    } catch (error) {
+      get().pushToast("error", `加载自动支付策略失败: ${formatIpcError(error)}`);
+    }
+  },
+
+  saveAutoPaySettings: async (settings) => {
+    if (get().autoPaySaving) return;
+    set({ autoPaySaving: true });
+    try {
+      const saved = await ipcSaveAutoPaySettings(settings);
+      set({ autoPaySettings: saved });
+      get().pushToast("success", "已保存本机自动支付策略");
+    } catch (error) {
+      get().pushToast("error", `保存自动支付策略失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ autoPaySaving: false });
+    }
+  },
+
+  refreshPayCredentialsStatus: async () => {
+    try {
+      const payCredentialsStatus = await ipcGetPayCredentialsStatus();
+      set({ payCredentialsStatus });
+    } catch (error) {
+      get().pushToast("error", `获取支付凭据状态失败: ${formatIpcError(error)}`);
+    }
+  },
+
+  savePayCredentials: async (alipayAccount, payPassword) => {
+    if (get().payCredentialsBusy) return false;
+    set({ payCredentialsBusy: true });
+    try {
+      const payCredentialsStatus = await ipcSavePayCredentials(
+        alipayAccount,
+        payPassword,
+      );
+      set({ payCredentialsStatus });
+      get().pushToast("success", "已将脱敏标识与支付凭据写入系统钥匙串");
+      return true;
+    } catch (error) {
+      get().pushToast("error", `写入支付凭据失败: ${formatIpcError(error)}`);
+      return false;
+    } finally {
+      set({ payCredentialsBusy: false });
+    }
+  },
+
+  deletePayCredentials: async () => {
+    if (get().payCredentialsBusy) return;
+    set({ payCredentialsBusy: true });
+    try {
+      const payCredentialsStatus = await ipcDeletePayCredentials();
+      set({ payCredentialsStatus });
+      get().pushToast("info", "已从系统钥匙串清除支付凭据");
+    } catch (error) {
+      get().pushToast("error", `清除支付凭据失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ payCredentialsBusy: false });
+    }
+  },
+
+  checkPayEnvironment: async () => {
+    if (get().payEnvChecking) return;
+    set({ payEnvChecking: true });
+    try {
+      const payEnvCheckReport = await ipcCheckPayEnvironment();
+      set({ payEnvCheckReport });
+    } catch (error) {
+      get().pushToast("error", `支付环境检查失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ payEnvChecking: false });
+    }
+  },
+
+  refreshPaySessionSnapshot: async () => {
+    if (!isTauriRuntime()) return;
+    const seq = payStateSeq;
+    try {
+      const paySession = await ipcGetPaySessionSnapshot();
+      if (seq !== payStateSeq) return;
+      set((state) =>
+        shouldApplyPaySession(state.paySession, paySession)
+          ? { paySession }
+          : {},
+      );
+    } catch {
+      // Quietly ignore transient background snapshot poll failures
+    }
+  },
+
+  refreshPayWarmupStatus: async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const prev = get().payWarmupStatus;
+      const payWarmupStatus = await ipcGetPayWarmupStatus();
+      set({ payWarmupStatus });
+      if (prev && !prev.completed && payWarmupStatus.completed) {
+        get().pushToast("success", "支付宝本机设备信任预热已完成");
+      }
+    } catch {
+      // Quietly ignore transient warmup status poll failures
+    }
+  },
+
+  startAutoPayForOrder: async (target) => {
+    if (get().payActionBusy) return;
+    payStateSeq += 1;
+    set({ payActionBusy: true, lastPostPayOutcome: null });
+    try {
+      const paySession = await ipcStartAutoPayForOrder(target);
+      set({
+        paySession,
+        activeView: "autopay",
+      });
+      get().pushToast("info", `已为订单 ${target.order_no} 启动本机自动支付流程`);
+    } catch (error) {
+      get().pushToast("error", `启动自动支付失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ payActionBusy: false });
+    }
+  },
+
+  runMockCashierPayTest: async (simulateRisk) => {
+    if (get().payActionBusy) return;
+    payStateSeq += 1;
+    set({ payActionBusy: true, lastPostPayOutcome: null });
+    try {
+      const paySession = await ipcRunMockCashierPayTest(simulateRisk);
+      set({ paySession });
+    } catch (error) {
+      get().pushToast("error", `模拟收银台测试失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ payActionBusy: false });
+    }
+  },
+
+  runOfflineRehearsal: async (scenario = "full_flow") => {
+    if (get().payActionBusy) return;
+    payStateSeq += 1;
+    set({ payActionBusy: true, lastPostPayOutcome: null });
+    try {
+      const paySession = await ipcRunOfflineRehearsal(scenario);
+      set({ paySession });
+      get().pushToast(
+        "info",
+        scenario === "sms_takeover"
+          ? "已启动风控弹窗人工接管演练（全离线本地演示）"
+          : "已启动全链路自动付款演练（含跳过买保险，免登录不扣钱）",
+      );
+    } catch (error) {
+      get().pushToast("error", `启动离线全链路演练失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ payActionBusy: false });
+    }
+  },
+
+  openPayWarmupWindow: async () => {
+    if (get().payActionBusy) return;
+    set({ payActionBusy: true });
+    try {
+      await ipcOpenPayWarmupWindow();
+      get().pushToast(
+        "info",
+        "已在持久支付环境中打开支付宝预热窗口，请手动登录并完成本机设备验证",
+      );
+      void get().refreshPayWarmupStatus();
+    } catch (error) {
+      get().pushToast("error", `打开预热窗口失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ payActionBusy: false });
+    }
+  },
+
+  triggerManualPayTakeover: async (reason) => {
+    if (get().payActionBusy) return;
+    payStateSeq += 1;
+    set({ payActionBusy: true });
+    try {
+      const paySession = await ipcTriggerManualPayTakeover(reason);
+      set({ paySession });
+    } catch (error) {
+      get().pushToast("error", `触发人工接管失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ payActionBusy: false });
+    }
+  },
+
+  dismissPayTakeover: async () => {
+    if (get().payActionBusy) return;
+    payStateSeq += 1;
+    set({ payActionBusy: true });
+    try {
+      const paySession = await ipcDismissPayTakeover();
+      set({ paySession });
+      get().pushToast("info", "已关闭人工接管提示");
+    } catch (error) {
+      get().pushToast("error", `关闭人工接管提示失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ payActionBusy: false });
+    }
+  },
+
+  focusPayWindow: async () => {
+    try {
+      await ipcFocusPayWindow();
+    } catch (error) {
+      get().pushToast("error", `置顶支付窗口失败: ${formatIpcError(error)}`);
+    }
+  },
+
+  verifyPostPayOrder: async (orderNo) => {
+    if (get().postPayChecking) return;
+    payStateSeq += 1;
+    set({ postPayChecking: true });
+    try {
+      const outcome = await ipcVerifyPostPayOrder(orderNo);
+      if (outcome.confirmed_paid) {
+        set({ lastPostPayOutcome: null });
+        get().pushToast(
+          "success",
+          `12306 已确认支付（订单号 ${outcome.order_no}），任务已完成`,
+        );
+      } else if (outcome.status === "cancelled_on_12306") {
+        set({ lastPostPayOutcome: null });
+        get().pushToast(
+          "info",
+          "已确认订单在 12306 取消，锁单已自动解除",
+        );
+      } else if (outcome.still_unpaid) {
+        set({ lastPostPayOutcome: outcome });
+        get().pushToast(
+          "warn",
+          `12306 显示订单 ${outcome.order_no} 仍待支付`,
+        );
+      } else if (outcome.status === "absent_from_unpaid_needs_verify") {
+        set({ lastPostPayOutcome: outcome });
+        get().pushToast(
+          "info",
+          `订单 ${outcome.order_no} 已不在未支付列表中，若已取消可点击「我已取消订单」`,
+        );
+      } else {
+        set({ lastPostPayOutcome: outcome });
+        get().pushToast("info", outcome.message);
+      }
+      await Promise.allSettled([
+        get().refreshPaySessionSnapshot(),
+        get().refreshPhase2State(20),
+        get().refreshAppStatus(),
+      ]);
+      if (get().unpaidOrdersQueried) {
+        await get().queryUnpaidOrders();
+      }
+    } catch (error) {
+      get().pushToast("error", `回查 12306 支付结果失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ postPayChecking: false });
+    }
+  },
+
+  dismissCancelledOrder: async (taskId, orderNo) => {
+    if (get().taskMutationId !== null) return;
+    taskStateSeq += 1;
+    payStateSeq += 1;
+    set({ taskMutationId: taskId });
+    try {
+      await ipcDismissCancelledOrder(taskId, orderNo);
+      set((state) => ({
+        lastPostPayOutcome:
+          state.lastPostPayOutcome?.order_no === orderNo
+            ? null
+            : state.lastPostPayOutcome,
+      }));
+      await Promise.allSettled([
+        get().refreshPhase2State(20),
+        get().refreshPaySessionSnapshot(),
+        get().refreshAppStatus(),
+      ]);
+      get().pushToast(
+        "success",
+        "已确认订单取消，锁单已解除，现在可删除或重新监控",
+      );
+    } catch (error) {
+      get().pushToast("error", `解除锁单失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ taskMutationId: null });
+    }
+  },
+
+  dismissPostPayOutcome: () => set({ lastPostPayOutcome: null }),
+
+  refreshCdnStatus: async () => {
+    try {
+      const cdnStatus = await ipcGetCdnStatus();
+      set({ cdnStatus });
+    } catch (error) {
+      get().pushToast("error", `获取 CDN 分流池状态失败: ${formatIpcError(error)}`);
+    }
+  },
+
+  refreshCdnPool: async () => {
+    if (get().cdnBusy) return;
+    set({ cdnBusy: true });
+    try {
+      const cdnStatus = await ipcRefreshCdnPool();
+      set({ cdnStatus });
+      get().pushToast(
+        "success",
+        `测速完成：已预热 ${cdnStatus.prewarmed_count} 个高速节点（候选 ${cdnStatus.total_candidates} 个）`,
+      );
+    } catch (error) {
+      get().pushToast("error", `网络加速测速失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ cdnBusy: false });
+    }
+  },
+
+  setCdnEnabled: async (enabled) => {
+    if (get().cdnBusy) return;
+    set({ cdnBusy: true });
+    try {
+      const cdnStatus = await ipcSetCdnEnabled(enabled);
+      set({ cdnStatus });
+      get().pushToast(
+        "info",
+        enabled
+          ? "已启用查票 CDN 分流（下单与登录保持直连粘性）"
+          : "已关闭查票 CDN 分流，全部请求使用直连",
+      );
+    } catch (error) {
+      get().pushToast("error", `切换 CDN 分流失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ cdnBusy: false });
+    }
+  },
+
+  discoverCdnNodes: async () => {
+    if (get().cdnBusy) return;
+    set({ cdnBusy: true });
+    try {
+      const report = await ipcDiscoverCdnNodes();
+      set({ lastCdnDiscovery: report });
+      get().pushToast(
+        "success",
+        `节点发现完成：共 ${report.total_unique} 个去重 IP（ECS ${report.ecs_discovered} / 系统DNS ${report.system_dns_discovered} / 种子 ${report.seed_count}）`,
+      );
+      await get().refreshCdnStatus();
+    } catch (error) {
+      get().pushToast("error", `ECS 发现节点失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ cdnBusy: false });
+    }
+  },
+
+  probeCdnNodes: async () => {
+    if (get().cdnBusy) return;
+    set({ cdnBusy: true });
+    try {
+      const report = await ipcProbeCdnNodes();
+      set({ lastCdnProbe: report });
+      get().pushToast(
+        "success",
+        `业务级测速完成：探测 ${report.probed} 个，健康 ${report.healthy}，连接预热 ${report.prewarmed}（耗时 ${report.elapsed_ms} ms）`,
+      );
+      await get().refreshCdnStatus();
+    } catch (error) {
+      get().pushToast("error", `CDN 测速与预热失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ cdnBusy: false });
+    }
+  },
+
+  resetCdnBreakers: async () => {
+    if (get().cdnBusy) return;
+    set({ cdnBusy: true });
+    try {
+      const cdnStatus = await ipcResetCdnBreakers();
+      set({ cdnStatus });
+      get().pushToast("info", "已重置全部 CDN 节点熔断冷却状态");
+    } catch (error) {
+      get().pushToast("error", `重置熔断失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ cdnBusy: false });
+    }
+  },
+
+  setActiveView: (activeView) => set({ activeView }),
+  openCreateTaskModal: () => set({ createTaskModalOpen: true }),
+  closeCreateTaskModal: () => set({ createTaskModalOpen: false }),
+  setLogDockOpen: (logDockOpen) => set({ logDockOpen }),
+
+  fetchEnvDiagnostics: async () => {
+    set({ diagnosticsBusy: true });
+    try {
+      const envDiagnostics = await ipcGetEnvDiagnostics();
+      set({ envDiagnostics });
+    } catch (error) {
+      get().pushToast("error", `获取环境诊断失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ diagnosticsBusy: false });
+    }
+  },
+
+  runKeychainRoundtrip: async () => {
+    set({ diagnosticsBusy: true });
+    try {
+      const keychainReport = await ipcTestKeychainRoundtrip();
+      set({ keychainReport });
+    } catch (error) {
+      get().pushToast("error", `钥匙串测试失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ diagnosticsBusy: false });
+    }
+  },
+
+  openPayDemoWindow: async (mode = "risk_demo") => {
+    set({ diagnosticsBusy: true });
+    try {
+      await ipcOpenPayWindow(mode);
+    } catch (error) {
+      get().pushToast("error", `打开支付窗口失败: ${formatIpcError(error)}`);
+    } finally {
+      set({ diagnosticsBusy: false });
+    }
+  },
+
+  enqueueLog: (entry) => {
+    pendingLogs.push(entry);
+    scheduleLogFlush(() => {
+      if (pendingLogs.length === 0) return;
+      const batch = pendingLogs;
+      pendingLogs = [];
+      set((state) => ({
+        logs: mergeLogsBounded(state.logs, batch),
+      }));
+    });
+  },
+
+  clearLogs: () => {
+    pendingLogs = [];
+    set({ logs: [] });
+  },
+  exportDiagnosticLogs: async () => {
+    try {
+      const exportedPath = await ipcExportDiagnosticLogs();
+      get().pushToast("success", `日志已导出至：${exportedPath}`);
+      return exportedPath;
+    } catch (error) {
+      get().pushToast("error", `导出诊断日志失败: ${formatIpcError(error)}`);
+      return null;
+    }
+  },
+  setLogLevelFilter: (logLevelFilter) => set({ logLevelFilter }),
+  setLogAutoScroll: (logAutoScroll) => set({ logAutoScroll }),
+}));

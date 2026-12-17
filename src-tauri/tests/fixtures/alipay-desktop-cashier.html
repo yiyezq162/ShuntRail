@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh">
+<title>支付宝 我的收银台</title>
+<header>
+  <h1>支付宝 我的收银台</h1>
+  <span id="J_orderAmount">9.00 元</span>
+</header>
+<form method="post" action="/cashier/pay.htm">
+  <div class="channel-row">
+    <input type="radio" id="credit" name="channel" checked>
+    <label for="credit">花呗 推荐</label>
+    <span class="money">支付 9.00 元</span>
+  </div>
+  <p role="status">安全设置检测成功！无需短信校验。</p>
+  <div class="ui-form-item">
+    <label>支付宝支付密码：</label>
+    <div id="payPassword_container" class="sixDigitPassword">
+      <input type="password" name="payPassword_rsainput" id="payPassword_rsainput">
+      <div aria-hidden="true"><b></b><b></b><b></b><b></b><b></b><b></b></div>
+    </div>
+    <span>请输入6位数字支付密码</span>
+  </div>
+  <a href="#" class="ui-button">确认付款</a>
+</form>
+</html>

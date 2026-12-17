@@ -1,0 +1,32 @@
+{
+  "productName": "ShuntRail",
+  "version": "0.1.0",
+  "identifier": "com.shuntrail.app",
+  "build": {
+    "beforeDevCommand": { "script": "pnpm dev", "cwd": "../ui" },
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": { "script": "pnpm build", "cwd": "../ui" },
+    "frontendDist": "../ui/dist"
+  },
+  "app": {
+    "withGlobalTauri": false,
+    "windows": [
+      {
+        "label": "main",
+        "title": "ShuntRail",
+        "width": 1360,
+        "height": 860,
+        "minWidth": 1080,
+        "minHeight": 700
+      }
+    ],
+    "security": { "capabilities": ["main-only", "main-probes", "main-phase1", "main-phase2", "main-phase3", "main-phase4", "main-phase5"] }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": ["icons/icon.png", "icons/icon.ico", "icons/icon.icns"],
+    "windows": { "webviewInstallMode": { "type": "downloadBootstrapper" } },
+    "macOS": { "minimumSystemVersion": "14.0" }
+  }
+}

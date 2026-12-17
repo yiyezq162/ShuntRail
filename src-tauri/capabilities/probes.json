@@ -1,0 +1,15 @@
+{
+  "identifier": "main-probes",
+  "windows": ["main"],
+  "permissions": [
+    "allow-get-env-diagnostics",
+    "allow-open-login-probe-window",
+    "allow-extract-login-cookies",
+    "allow-open-pay-window",
+    "allow-handoff-login-to-pay",
+    "allow-start-pay-risk-monitor",
+    "allow-stop-pay-risk-monitor",
+    "allow-get-pay-monitor-status",
+    "allow-test-keychain-roundtrip"
+  ]
+}

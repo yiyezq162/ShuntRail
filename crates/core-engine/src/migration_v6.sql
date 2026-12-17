@@ -1,0 +1,2 @@
+ALTER TABLE cdn_scores ADD COLUMN consecutive_failures INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE cdn_scores ADD COLUMN cooldown_level INTEGER NOT NULL DEFAULT 0;

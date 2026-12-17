@@ -1,0 +1,78 @@
+name: Desktop build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.34.10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: ui/pnpm-lock.yaml
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: pnpm --dir ui install --frozen-lockfile
+      - run: pnpm --dir ui typecheck
+      - run: pnpm --dir ui test:cashier
+      - run: pnpm --dir ui build
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+      - name: Build installers
+        id: package
+        if: >-
+          github.repository == 'yiyezq162/ShuntRail' &&
+          github.ref == 'refs/heads/main' &&
+          (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        run: pnpm dlx @tauri-apps/cli@2.13.0 build -- --locked
+      - name: Validate desktop build without packaging
+        if: steps.package.outcome == 'skipped'
+        run: pnpm dlx @tauri-apps/cli@2.13.0 build --no-bundle -- --locked
+      - name: Check installers and include license and source
+        if: steps.package.outcome == 'success'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          case "$RUNNER_OS" in
+            macOS) installers=(target/release/bundle/dmg/*.dmg) ;;
+            Windows) installers=(target/release/bundle/msi/*.msi target/release/bundle/nsis/*.exe) ;;
+            *) exit 1 ;;
+          esac
+          if (( ${#installers[@]} == 0 )); then
+            echo "::error::No installer found for $RUNNER_OS"
+            exit 1
+          fi
+          for installer in "${installers[@]}"; do
+            if [[ ! -f "$installer" || ! -s "$installer" ]]; then
+              echo "::error::Invalid installer: $installer"
+              exit 1
+            fi
+          done
+          mkdir artifact
+          cp LICENSE "${installers[@]}" artifact/
+          printf '%s/%s/tree/%s\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_SHA" > artifact/SOURCE.txt
+      - uses: actions/upload-artifact@v4
+        if: steps.package.outcome == 'success'
+        with:
+          name: shuntrail-${{ matrix.os }}
+          path: artifact/
+          if-no-files-found: error

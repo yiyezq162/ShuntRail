@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>离线演练 · 铁路支付网关</title>
+<main>
+  <h1>铁路支付网关</h1>
+  <p>模拟订单 MOCK20261202 · ¥9.00</p>
+  <button type="button" disabled>工商银行</button>
+  <button type="button" disabled>建设银行</button>
+  <form method="get" action="/mock-cashier/stage2">
+    <input type="hidden" name="rehearsal" value="1">
+    __SCENARIO_INPUT__
+    <button type="submit">支付宝</button>
+  </form>
+</main>
+</html>

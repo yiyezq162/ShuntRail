@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>ShuntRail 本地模拟收银台</title>
+<style>
+body { margin: 0; background: #f3f6fa; font: 16px system-ui, sans-serif; color: #1f2937 }
+main { max-width: 32rem; margin: 4rem auto; background: white; border: 1px solid #dce3ee; padding: 2rem; border-radius: 1rem }
+label, p { display: block; margin: .75rem 0 } button { margin-top: 1rem; padding: .5rem 1rem }
+</style>
+<main>
+  <h1>本地模拟收银台</h1>
+  <div id="cashier">__CASHIER_CONTENT__</div>
+</main>
+<script>
+(() => {
+  const query = new URLSearchParams(location.search);
+  const risk = query.get("risk");
+  const stage = location.pathname.split("/").at(-1);
+  const cashier = document.getElementById("cashier");
+  const risks = { sms: "短信验证", captcha: "滑块验证", qr: "扫码验证", unknown: "模拟未知页面" };
+  if (stage === "stage2" && query.get("rehearsal") === "1" && risk === "sms") {
+    const modal = document.createElement("section");
+    modal.setAttribute("role", "dialog");
+    modal.dataset.payRisk = "sms";
+    modal.innerHTML = '<h2>信息校验</h2><label for="smsCode">手机短信校验码</label>'
+      + '<input id="smsCode" autocomplete="one-time-code"><p>没有收到校验码</p>';
+    cashier.append(modal);
+    return;
+  }
+  if (stage === "stage2" && Object.hasOwn(risks, risk)) {
+    const challenge = document.createElement("h2");
+    challenge.dataset.payRisk = risk;
+    challenge.textContent = risks[risk];
+    cashier.replaceChildren(challenge);
+    return;
+  }
+  if (stage === "stage2" && risk === "timeout") {
+    cashier.textContent = "正在加载付款信息…";
+    return;
+  }
+  if (stage === "stage2" && risk === "method") {
+    for (const row of cashier.querySelectorAll("[data-pay-safe-method]")) row.remove();
+    cashier.querySelector("input[type=radio]").checked = true;
+  }
+  if (stage === "stage2" && risk === "amount") {
+    cashier.querySelector("[data-pay-amount]").textContent = "¥1553.00";
+  }
+  if (risk === "segmented") {
+    const group = document.createElement("fieldset");
+    group.dataset.payPasswordGroup = "";
+    const legend = document.createElement("legend");
+    legend.textContent = "支付宝支付密码";
+    group.append(legend);
+    for (let index = 0; index < 6; index++) {
+      const cell = document.createElement("input");
+      cell.type = "password";
+      cell.maxLength = 1;
+      cell.size = 2;
+      cell.dataset.payPassword = "";
+      group.append(cell);
+    }
+    cashier.querySelector("[data-pay-password]")?.closest("label").replaceWith(group);
+  }
+  cashier.querySelector("form")?.addEventListener("submit", event => {
+    event.preventDefault();
+    const fields = [...cashier.querySelectorAll("[data-pay-password]")];
+    const account = cashier.querySelector("[data-pay-account]");
+    if (!/^\d{6}$/.test(fields.map(field => field.value).join("")) || account && !account.value.trim()) return;
+    for (const field of fields) field.value = "";
+    if (account) account.value = "";
+    if (stage === "stage2" && risk === "post_submit_sms") {
+      setTimeout(() => {
+        const modal = document.createElement("section");
+        modal.setAttribute("role", "dialog");
+        modal.innerHTML = '<h2>信息校验</h2><label>手机短信校验码 <input></label><button>没有收到校验码</button>';
+        cashier.append(modal);
+      }, 650);
+      return;
+    }
+    location.assign(stage === "stage1" ? "/mock-cashier/stage2" + location.search : "/mock-cashier/done");
+  });
+})();
+</script>
+</html>

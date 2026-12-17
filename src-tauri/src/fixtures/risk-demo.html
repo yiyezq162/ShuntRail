@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Risk demo</title>
+<style>
+  body { max-width: 44rem; margin: 4rem auto; padding: 0 1.5rem; background: #f1f5ee; color: #172922; font: 16px/1.6 system-ui; }
+  h1 { font-size: 2.25rem; margin: 0; }
+  button { font: inherit; cursor: pointer; padding: .35rem .65rem; margin: .25rem; }
+  output { display: block; margin-top: 1rem; }
+</style>
+<h1>Mock cashier</h1>
+<p>Start the monitor in ShuntRail, then choose a risk marker.</p>
+<div>
+  <button data-mode="normal">Normal Cashier</button>
+  <button data-mode="sms">Trigger SMS Risk</button>
+  <button data-mode="captcha">Trigger Captcha Risk</button>
+  <button data-mode="qr">Trigger QR Challenge</button>
+  <button data-mode="unknown">Trigger Unknown DOM</button>
+</div>
+<div id="stage"><p>Cashier ready.</p></div>
+<button id="acl">Test Remote IPC Blocked</button>
+<output id="acl-result" aria-live="polite"></output>
+<script>
+  const stage = document.querySelector('#stage');
+  const modes = { normal: 'Cashier ready.', sms: 'SMS verification', captcha: 'Captcha or slider', qr: 'QR verification challenge', unknown: 'Unrecognized cashier step' };
+  for (const button of document.querySelectorAll('[data-mode]')) {
+    button.addEventListener('click', () => {
+      const mode = button.dataset.mode;
+      const node = document.createElement('p');
+      node.textContent = modes[mode];
+      if (mode !== 'normal') node.dataset.shuntrailRisk = mode;
+      stage.replaceChildren(node);
+    });
+  }
+
+  let result = document.querySelector('#acl-result');
+  document.querySelector('#acl').addEventListener('click', async () => {
+    if (typeof window.__TAURI_INTERNALS__?.invoke !== 'function') {
+      result.textContent = 'Blocked: no IPC bridge is available.';
+      return;
+    }
+    result.textContent = 'Waiting for an IPC response…';
+    const timeout = setTimeout(() => { result.textContent = 'Unknown: IPC returned no decision.'; }, 3000);
+    try {
+      await window.__TAURI_INTERNALS__?.invoke('test_keychain_roundtrip');
+      result.textContent = 'FAIL: remote IPC was accepted.';
+    } catch (error) {
+      result.textContent = /acl|not allowed|permission|denied/i.test(String(error))
+        ? 'PASS: Tauri ACL rejected remote IPC.'
+        : 'Unknown: IPC failed before an ACL decision could be confirmed.';
+    } finally {
+      clearTimeout(timeout);
+    }
+  });
+</script>
+</html>

@@ -1,0 +1,5 @@
+{
+  "identifier": "main-only",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

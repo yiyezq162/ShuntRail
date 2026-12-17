@@ -1,0 +1,14 @@
+{
+  "identifier": "main-phase5",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-get-cdn-status",
+    "allow-set-cdn-enabled",
+    "allow-discover-cdn-nodes",
+    "allow-probe-cdn-nodes",
+    "allow-refresh-cdn-pool",
+    "allow-reset-cdn-breakers"
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "identifier": "main-phase3",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-list-alternative-groups",
+    "allow-create-alternative-group",
+    "allow-delete-alternative-group",
+    "allow-get-notify-settings",
+    "allow-save-notify-settings",
+    "allow-get-notify-secrets-status",
+    "allow-clear-notify-secret",
+    "allow-test-notify-channels"
+  ]
+}

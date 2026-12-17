@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Pay profile</title>
+<style>
+  body { max-width: 44rem; margin: 4rem auto; padding: 0 1.5rem; background: #f1f5ee; color: #172922; font: 16px/1.6 system-ui; }
+  h1 { font-size: 2.25rem; margin: 0; }
+  dt { font-weight: 700; }
+  dd { margin: 0 0 1rem; font-family: ui-monospace, monospace; }
+</style>
+<h1>Pay profile check</h1>
+<p>Quit ShuntRail, relaunch it, then reopen this page to compare the timestamp and incoming cookie names.</p>
+<dl>
+  <dt>Origin</dt><dd id="origin"></dd>
+  <dt>localStorage timestamp</dt><dd id="storage"></dd>
+  <dt>Cookie names in this request</dt><dd id="cookie-names">{{COOKIE_NAMES}}</dd>
+</dl>
+<script>
+  document.querySelector('#origin').textContent = location.origin;
+  const key = 'shuntrail.pay.firstOpenedAt';
+  const previous = localStorage.getItem(key);
+  const timestamp = previous ?? new Date().toISOString();
+  if (previous === null) localStorage.setItem(key, timestamp);
+  document.querySelector('#storage').textContent = timestamp + (previous ? ' (restored)' : ' (new)');
+</script>
+</html>

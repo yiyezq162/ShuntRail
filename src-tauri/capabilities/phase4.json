@@ -1,0 +1,25 @@
+{
+  "identifier": "main-phase4",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "allow-get-auto-pay-settings",
+    "allow-save-auto-pay-settings",
+    "allow-get-pay-credentials-status",
+    "allow-save-pay-credentials",
+    "allow-delete-pay-credentials",
+    "allow-check-pay-environment",
+    "allow-get-pay-session-snapshot",
+    "allow-start-auto-pay-for-order",
+    "allow-run-mock-cashier-pay-test",
+    "allow-run-offline-rehearsal",
+    "allow-open-pay-warmup-window",
+    "allow-get-pay-warmup-status",
+    "allow-trigger-manual-pay-takeover",
+    "allow-dismiss-pay-takeover",
+    "allow-focus-pay-window",
+    "allow-verify-post-pay-order",
+    "allow-dismiss-cancelled-order"
+  ]
+}
