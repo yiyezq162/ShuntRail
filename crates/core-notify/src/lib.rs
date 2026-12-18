@@ -18,8 +18,8 @@ use serde_json::{Value, json};
 use tokio::task::JoinSet;
 use url::Url;
 
-type SoundHook = Arc<dyn Fn(NotifyPriority) + Send + Sync>;
-type NativeHook = Arc<dyn Fn(&str, &str, NotifyPriority) + Send + Sync>;
+type SoundHook<T = ()> = Arc<dyn Fn(NotifyPriority) -> T + Send + Sync>;
+type NativeHook<T = ()> = Arc<dyn Fn(&str, &str, NotifyPriority) -> T + Send + Sync>;
 type SecretHydrator = Arc<dyn Fn(&mut NotifySecrets, &NotifySettings) + Send + Sync>;
 type Delivery = Result<(), String>;
 
@@ -28,8 +28,8 @@ const MAX_RECENT: usize = 2048;
 #[derive(Clone)]
 pub struct NotifyDispatcher {
     http: Client,
-    sound: Option<SoundHook>,
-    native: Option<NativeHook>,
+    sound: Option<SoundHook<bool>>,
+    native: Option<NativeHook<bool>>,
     hydrate_secrets: Option<SecretHydrator>,
     server_chan: Url,
     push_plus: Url,
@@ -63,6 +63,27 @@ impl NotifyDispatcher {
     pub fn new(
         sound: Option<SoundHook>,
         native: Option<NativeHook>,
+    ) -> Result<Self, reqwest::Error> {
+        Self::new_with_status(
+            sound.map(|hook| {
+                Arc::new(move |priority| {
+                    hook(priority);
+                    true
+                }) as SoundHook<bool>
+            }),
+            native.map(|hook| {
+                Arc::new(move |title: &str, body: &str, priority| {
+                    hook(title, body, priority);
+                    true
+                }) as NativeHook<bool>
+            }),
+        )
+    }
+
+    /// Local hooks return whether the platform accepted the notification.
+    pub fn new_with_status(
+        sound: Option<SoundHook<bool>>,
+        native: Option<NativeHook<bool>>,
     ) -> Result<Self, reqwest::Error> {
         Ok(Self {
             http: Client::builder()
@@ -235,13 +256,17 @@ impl NotifyDispatcher {
                 let hook = self.sound.clone().ok_or("当前平台未提供声音通知")?;
                 tokio::task::spawn_blocking(move || hook(event.priority))
                     .await
-                    .map_err(|_| "声音通知执行失败".into())
+                    .unwrap_or(false)
+                    .then_some(())
+                    .ok_or_else(|| "声音通知执行失败".into())
             }
             Channel::Native => {
                 let hook = self.native.clone().ok_or("当前平台未提供系统通知")?;
                 tokio::task::spawn_blocking(move || hook(&event.title, &event.body, event.priority))
                     .await
-                    .map_err(|_| "系统通知执行失败".into())
+                    .unwrap_or(false)
+                    .then_some(())
+                    .ok_or_else(|| "系统通知执行失败".into())
             }
             Channel::Bark => {
                 let url = append_segment(http_url(&settings.bark.server_url)?, &secrets.bark_key)?;
@@ -401,6 +426,30 @@ mod tests {
             title: "通知测试".into(),
             body: "本地回归测试".into(),
             ts_ms: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn local_failures_are_reported_independently_without_content() {
+        for (sound, native) in [(false, true), (true, false), (false, false)] {
+            let dispatcher = NotifyDispatcher::new_with_status(
+                Some(Arc::new(move |_| sound)),
+                Some(Arc::new(move |_, _, _| native)),
+            )
+            .unwrap();
+            let report = dispatcher
+                .dispatch(&NotifySettings::default(), event(NotifyEventKind::Test))
+                .await;
+            assert_eq!(report.results.len(), 2);
+            for (result, (channel, ok, message)) in report.results.iter().zip([
+                ("os_native", native, "系统通知执行失败"),
+                ("sound", sound, "声音通知执行失败"),
+            ]) {
+                assert_eq!(result.channel, channel);
+                assert_eq!(result.ok, ok);
+                assert!(!result.skipped_dedup);
+                assert_eq!(result.error.as_deref(), (!ok).then_some(message));
+            }
         }
     }
 
