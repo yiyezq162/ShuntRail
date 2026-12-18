@@ -50,6 +50,14 @@ const railway = (order) => {
     }
     const modals = '[role=dialog],[aria-modal=true],dialog,.modal,.dialog,.ui-dialog,.layui-layer,.dhtmlx_window_active,.pop-box';
     if (payConfirm) {
+        // Re-read explicit order evidence on every inspection, including prepare.
+        // Bare transaction IDs can belong to the payment provider.
+        const text = document.body?.innerText || "";
+        const labels = text.matchAll(/订单(?:号码?|编号)\s*[:：]?\s*([A-Za-z0-9-]+)/g);
+        if ([...labels].some(([, id]) => id !== order)
+            || [...document.querySelectorAll("[data-sequence]")].some(node => node.dataset.sequence !== order)) {
+            return { stage: "railway_confirm", next: null };
+        }
         const dialogs = visibleNodes(modals).filter(node => {
             const text = node.innerText || node.textContent || "";
             return /乘意险|铁路保险|意外险|添加保障|是否购买.*保险|购买.*保障/.test(text)

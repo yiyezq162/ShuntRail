@@ -207,6 +207,46 @@ test("gateway identifies image and input brands without choosing another bank", 
 
 const payConfirmUrl = "https://kyfw.12306.cn/otn/payOrder/init";
 
+const orderInfo = id => `<div class="order-info-box">订单号 ${id}</div>`;
+const payButton = id => `<button data-sequence="${id}">网上支付</button>`;
+for (const [reason, html] of [
+    ["wrong order", orderInfo(otherOrder) + payButton(otherOrder)],
+    ["label alone", orderInfo(otherOrder) + "<button>网上支付</button>"],
+    ["sequence alone", payButton(otherOrder)],
+    ["conflicting labels", orderInfo(syntheticOrder) + orderInfo(otherOrder) + payButton(syntheticOrder)],
+    ["conflicting sequence", orderInfo(syntheticOrder) + payButton(otherOrder)],
+    ["multiple sequences", `<div data-sequence="${otherOrder}"></div>` + payButton(syntheticOrder)],
+    ["insurance", orderInfo(otherOrder) + '<section role="dialog">铁路保险<button>暂不购买</button></section>'],
+    ["channel selection", orderInfo(otherOrder) + "<button>支付宝</button>"],
+]) {
+    test(`railway confirmation blocks ${reason}`, t => {
+        const { poll, prepare } = paymentPage(t, html, payConfirmUrl);
+        const page = poll();
+        assert.equal(page.ready, false);
+        assert.equal(prepare(page), null);
+    });
+}
+
+test("railway confirmation accepts matching identifiers and ignores unrelated transaction IDs", t => {
+    const html = orderInfo(syntheticOrder) + `<p>支付宝交易流水 ${otherOrder}</p>` + payButton(syntheticOrder);
+    const { poll, prepare } = paymentPage(t, html, payConfirmUrl);
+    assert.equal(prepare(poll()).next.dataset.sequence, syntheticOrder);
+    const bare = paymentPage(t, `<p>${otherOrder}</p><button>网上支付</button>`, payConfirmUrl);
+    assert.equal(bare.prepare(bare.poll()).next.textContent, "网上支付");
+});
+
+test("railway confirmation rechecks both order sources at prepare", t => {
+    const { window, poll, prepare } = paymentPage(t, orderInfo(syntheticOrder) + payButton(syntheticOrder), payConfirmUrl);
+    const page = poll();
+    assert.equal(page.ready, true);
+    const button = window.document.querySelector("button");
+    button.dataset.sequence = otherOrder;
+    assert.equal(prepare(page), null);
+    button.dataset.sequence = syntheticOrder;
+    window.document.querySelector(".order-info-box").textContent = "订单号：" + otherOrder;
+    assert.equal(prepare(page), null);
+});
+
 test("railway insurance detector offers only the unique decline control", t => {
     const html = '<button>网上支付</button><section role="dialog"><h2>是否购买铁路乘意险</h2>'
         + '<button id="buy" value="取消">购买乘意险 3元</button>'
