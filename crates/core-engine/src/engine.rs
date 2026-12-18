@@ -1439,6 +1439,8 @@ impl BookingEngine {
                         );
                     }
                     [] if intent.intent_type == WAITLIST_INTENT
+                        // Allow for orders that appear after a slow confirm times out.
+                        && now().saturating_sub(intent.updated_at_ms) >= 120_000
                         && !waiting
                             .iter()
                             .any(|order| waitlist_matches(intent, order, false)) =>

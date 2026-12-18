@@ -204,8 +204,26 @@ async fn waitlist_prepay_cap_happy_path_and_timeout_recovery() {
             assert!(engine.reconcile_unknown_orders("default").await.is_err());
             assert!(engine.start_task(&sibling.id).await.is_err());
             rig.mock.malformed_unpaid.store(false, SeqCst);
+            let empty = engine.reconcile_unknown_orders("default").await.unwrap();
+            assert_eq!(empty.checked_intents, 1);
+            assert_eq!(empty.cleared_intents, 0);
+            assert_eq!(empty.still_unknown, 1);
+            assert!(empty.resolved_waitlist_orders.is_empty());
+            assert!(empty.message.contains("仍待核对 1 项"));
+            let saved = engine.get_task(&task.id).unwrap().unwrap();
+            assert_eq!(saved.state, TaskState::UnknownResult);
+            assert_eq!(saved.waitlist_state, WaitlistState::PrepayUnknown);
+            assert_eq!(saved.last_message, unknown.last_message);
+            assert_eq!(
+                engine.list_order_intents(10).unwrap()[0].status,
+                OrderIntentStatus::UnknownResult
+            );
+            assert!(engine.start_task(&sibling.id).await.is_err());
+
             rig.mock.waitlist_recovery.store(true, SeqCst);
             let resolved = engine.reconcile_unknown_orders("default").await.unwrap();
+            assert_eq!(resolved.resolved_waitlist_orders.len(), 1);
+            assert_eq!(resolved.cleared_intents, 0);
             assert_eq!(
                 resolved.resolved_waitlist_orders[0].reserve_no,
                 "W-RECOVERED"
@@ -228,6 +246,79 @@ async fn waitlist_prepay_cap_happy_path_and_timeout_recovery() {
         }
         assert!(rig.mock.submits.lock().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn waitlist_empty_reconciliation_ages_from_unknown_result_after_restart() {
+    let rig = Rig::new(vec![route("VNP", TRAVEL, 0, true)]).await;
+    rig.mock.waitlist_timeout.store(true, SeqCst);
+    let engine = rig.engine(None);
+    let mut config = rig.config(TRAVEL, 1).await;
+    config.waitlist = WaitlistConfig {
+        enabled: true,
+        coordination: NormalWaitlistCoordination::WaitlistOnly,
+        ..Default::default()
+    };
+    let task = engine.create_task(config).unwrap();
+    engine.start_task(&task.id).await.unwrap();
+    state(&engine, &task.id, TaskState::UnknownResult).await;
+    let mut intent = engine.list_order_intents(10).unwrap().remove(0);
+    until(|| Arc::strong_count(&engine) == 1).await;
+    drop(engine);
+
+    let db = rusqlite::Connection::open(&rig.path).unwrap();
+    // Simulate a slow confirm and advance the persisted clock without waiting two minutes.
+    intent.created_at_ms -= 240_000;
+    let mut restart_at_age = |age_ms| {
+        intent.updated_at_ms = core_model::unix_time_ms(std::time::SystemTime::now()) - age_ms;
+        db.execute(
+            "UPDATE order_intents SET created_at=?1, updated_at=?2, payload_json=?3 WHERE id=?4",
+            rusqlite::params![
+                intent.created_at_ms,
+                intent.updated_at_ms,
+                serde_json::to_string(&intent).unwrap(),
+                intent.id
+            ],
+        )
+        .unwrap();
+        let engine = rig.engine(None);
+        assert_eq!(engine.recover_on_startup().unwrap(), 1);
+        (engine, intent.updated_at_ms)
+    };
+    let (engine, updated_at_ms) = restart_at_age(119_000);
+    let early = engine.reconcile_unknown_orders("default").await.unwrap();
+    assert_eq!(early.checked_intents, 1);
+    assert_eq!(early.cleared_intents, 0);
+    assert_eq!(early.still_unknown, 1);
+    assert!(early.resolved_waitlist_orders.is_empty());
+    let stored = engine.list_order_intents(10).unwrap().remove(0);
+    assert_eq!(stored.status, OrderIntentStatus::UnknownResult);
+    assert_eq!(stored.updated_at_ms, updated_at_ms);
+    assert!(engine.start_task(&task.id).await.is_err());
+    drop(engine);
+
+    let (engine, _) = restart_at_age(120_000);
+    let mature = engine.reconcile_unknown_orders("default").await.unwrap();
+    assert_eq!(mature.checked_intents, 1);
+    assert_eq!(mature.cleared_intents, 1);
+    assert_eq!(mature.still_unknown, 0);
+    assert!(mature.resolved_waitlist_orders.is_empty());
+    assert_eq!(
+        engine.list_order_intents(10).unwrap()[0].status,
+        OrderIntentStatus::ReconciledNoOrder
+    );
+    let saved = engine.get_task(&task.id).unwrap().unwrap();
+    assert_eq!(saved.state, TaskState::Idle);
+    assert_eq!(saved.waitlist_state, WaitlistState::None);
+    assert_eq!(
+        saved.last_message.as_deref(),
+        Some("铁路候补订单列表中没有匹配订单")
+    );
+    assert_eq!(rig.mock.waitlist_confirms.load(SeqCst), 1);
+    rig.mock.waitlist_timeout.store(false, SeqCst);
+    engine.start_task(&task.id).await.unwrap();
+    state(&engine, &task.id, TaskState::WaitlistActive).await;
+    assert_eq!(rig.mock.waitlist_confirms.load(SeqCst), 2);
 }
 
 #[tokio::test]
