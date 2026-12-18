@@ -1340,7 +1340,7 @@ impl BookingEngine {
                             .iter()
                             .enumerate()
                             .filter_map(|(i, order)| {
-                                routes::waitlist_matches(config, intent, order, &stations, true)
+                                routes::exact_waitlist_match(config, intent, order, &stations)
                                     .then_some(i + normal.len())
                             })
                             .collect()
@@ -1398,9 +1398,9 @@ impl BookingEngine {
                         );
                     }
                     [] if intent.intent_type == WAITLIST_INTENT
-                        && !waiting.iter().any(|order| {
-                            routes::waitlist_matches(config, intent, order, &stations, false)
-                        }) =>
+                        && !waiting
+                            .iter()
+                            .any(|order| routes::plausible_waitlist_match(intent, order)) =>
                     {
                         intent.status = OrderIntentStatus::ReconciledNoOrder;
                         intent.reason = Some("铁路候补订单列表中没有匹配订单".into());

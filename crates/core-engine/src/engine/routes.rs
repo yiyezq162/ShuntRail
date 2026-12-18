@@ -1,4 +1,4 @@
-use core_model::{Station, VerifiedExtensionBase};
+use core_model::{Station, UnpaidWaitlistOrder, VerifiedExtensionBase, WaitlistOrderRoute};
 
 use super::*;
 
@@ -257,62 +257,68 @@ pub(super) fn normal_matches(
         && same_passengers(&intent.passenger_names, &order.passenger_names)
 }
 
-pub(super) fn waitlist_matches(
-    config: &TaskConfig,
-    intent: &OrderIntent,
-    order: &core_model::UnpaidWaitlistOrder,
-    stations: &[Station],
-    exact: bool,
-) -> bool {
-    if intent
-        .order_no
-        .as_deref()
-        .is_some_and(|number| number != order.reserve_no)
-        || order.routes.is_empty()
-    {
-        return false;
-    }
-    if !exact && intent.order_no.is_some() {
-        return true;
-    }
-    let route_matches = |route: &core_model::WaitlistOrderRoute| {
-        let matches = |train: &str, date: &str, from: &str, to: &str| {
-            same_service(train, date, &route.train_code, &route.train_date)
-                && (!exact
-                    || base_names(config, train, date, from, to).is_some_and(|(a, b)| {
-                        route
-                            .from_station
-                            .as_deref()
-                            .is_some_and(|name| station_matches(stations, from, a, name))
-                            && route
-                                .to_station
-                                .as_deref()
-                                .is_some_and(|name| station_matches(stations, to, b, name))
-                    }))
-        };
-        if intent.waitlist_candidates.is_empty() {
-            matches(
-                &intent.train_code,
-                &intent.train_date,
-                &intent.from_station,
-                &intent.to_station,
-            )
-        } else {
-            intent.waitlist_candidates.iter().any(|choice| {
+fn waitlist_pairs_for_service<'a>(
+    intent: &'a OrderIntent,
+    route: &'a WaitlistOrderRoute,
+) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let matches = move |code: &str, date: &str| {
+        same_service(code, date, &route.train_code, &route.train_date)
+    };
+    let legacy = (intent.waitlist_candidates.is_empty()
+        && matches(&intent.train_code, &intent.train_date))
+    .then_some((intent.from_station.as_str(), intent.to_station.as_str()));
+    legacy.into_iter().chain(
+        intent
+            .waitlist_candidates
+            .iter()
+            .filter(move |choice| matches(&choice.train_code, &choice.train_date))
+            .filter_map(|choice| {
                 choice
                     .from_station
                     .as_deref()
                     .zip(choice.to_station.as_deref())
-                    .is_some_and(|(from, to)| {
-                        matches(&choice.train_code, &choice.train_date, from, to)
-                    })
-            })
-        }
-    };
-    if exact {
-        order.routes.iter().all(route_matches)
-            && same_passengers(&intent.passenger_names, &order.passenger_names)
-    } else {
-        order.routes.iter().any(route_matches)
+            }),
+    )
+}
+
+pub(super) fn plausible_waitlist_match(intent: &OrderIntent, order: &UnpaidWaitlistOrder) -> bool {
+    if let Some(number) = &intent.order_no {
+        return !order.routes.is_empty() && number == &order.reserve_no;
     }
+    order
+        .routes
+        .iter()
+        .any(|route| waitlist_pairs_for_service(intent, route).next().is_some())
+}
+
+pub(super) fn exact_waitlist_match(
+    config: &TaskConfig,
+    intent: &OrderIntent,
+    order: &UnpaidWaitlistOrder,
+    stations: &[Station],
+) -> bool {
+    if order.routes.is_empty()
+        || intent
+            .order_no
+            .as_deref()
+            .is_some_and(|number| number != order.reserve_no)
+    {
+        return false;
+    }
+    order.routes.iter().all(|route| {
+        waitlist_pairs_for_service(intent, route).any(|(from, to)| {
+            base_names(config, &route.train_code, &route.train_date, from, to).is_some_and(
+                |(a, b)| {
+                    route
+                        .from_station
+                        .as_deref()
+                        .is_some_and(|name| station_matches(stations, from, a, name))
+                        && route
+                            .to_station
+                            .as_deref()
+                            .is_some_and(|name| station_matches(stations, to, b, name))
+                },
+            )
+        })
+    }) && same_passengers(&intent.passenger_names, &order.passenger_names)
 }
