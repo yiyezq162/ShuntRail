@@ -29,15 +29,15 @@ pub fn play_takeover_alert_sound() {
     });
 
     #[cfg(target_os = "windows")]
-    windows_alert_sound();
+    let _ = windows_alert_sound();
 }
 
 #[cfg(target_os = "windows")]
-pub(super) fn windows_alert_sound() {
+pub(super) fn windows_alert_sound() -> bool {
     use windows_sys::Win32::{
         System::Diagnostics::Debug::MessageBeep, UI::WindowsAndMessaging::MB_ICONEXCLAMATION,
     };
 
     // MessageBeep takes a constant and queues playback asynchronously.
-    unsafe { MessageBeep(MB_ICONEXCLAMATION) };
+    unsafe { MessageBeep(MB_ICONEXCLAMATION) != 0 }
 }

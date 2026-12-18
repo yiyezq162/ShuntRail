@@ -22,7 +22,7 @@ impl BookingEngine {
     }
 
     pub fn cdn_needs_warmup(&self) -> bool {
-        !self.cdn.has_prewarmed_nodes()
+        self.cdn.is_enabled() && !self.cdn.has_prewarmed_nodes()
     }
 
     pub async fn refresh_cdn_pool(&self) -> std::result::Result<CdnPoolStatus, String> {
@@ -39,7 +39,7 @@ impl BookingEngine {
         let Some(engine) = engine.upgrade() else {
             return;
         };
-        if !engine.cdn_automation {
+        if !engine.cdn_automation || !engine.cdn.is_enabled() {
             return;
         }
         let Ok(mut refreshed) = engine.cdn_refresh.try_lock() else {
@@ -160,5 +160,41 @@ impl BookingEngine {
             self.saved_cdn_version.store(version, Ordering::Relaxed);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn disabled_cdn_skips_startup_and_background_but_allows_manual_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Storage::open(dir.path().join("cdn.db")).unwrap();
+        // A numeric host fails the discovery precondition before any DNS or probes.
+        let client = Client12306::new(reqwest::Client::new())
+            .with_base_url("http://127.0.0.1")
+            .unwrap();
+        let engine = Arc::new(
+            BookingEngine::new(
+                Arc::new(Mutex::new(db)),
+                client,
+                EngineOptions::default(),
+                |_| {},
+            )
+            .with_cdn_automation(),
+        );
+        engine.restore_cdn().unwrap();
+        assert!(!engine.cdn_needs_warmup());
+        BookingEngine::warm_cdn_in_background(Arc::downgrade(&engine)).await;
+        assert!(engine.cdn_refresh.lock().await.is_none());
+
+        let error = engine.refresh_cdn_pool().await.unwrap_err();
+        assert!(error.contains("CDN 发现需要有效的铁路主机名"));
+
+        engine.set_cdn_enabled(true).unwrap();
+        assert!(engine.cdn_needs_warmup());
+        BookingEngine::warm_cdn_in_background(Arc::downgrade(&engine)).await;
+        assert!(engine.cdn_refresh.lock().await.is_some());
     }
 }
