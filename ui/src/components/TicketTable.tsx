@@ -36,6 +36,8 @@ import {
   cn,
   getTrainSelectionKey,
   isBeyondPresaleWindow,
+  matchesStations,
+  trainRouteLabel,
 } from "../lib/utils";
 import {
   getVisibleSeatColumnIds,
@@ -384,6 +386,10 @@ export function TicketTable({ filteredTrains, totalCount }: TicketTableProps) {
   const queryTickets = useAppStore((s) => s.queryTickets);
   const queryReferenceTickets = useAppStore((s) => s.queryReferenceTickets);
   const openCreateTaskModal = useAppStore((s) => s.openCreateTaskModal);
+  const exactStationsOnly = useAppStore((s) => s.exactStationsOnly);
+  const setExactStationsOnly = useAppStore((s) => s.setExactStationsOnly);
+  const from = useAppStore((s) => s.fromStation.telecode);
+  const to = useAppStore((s) => s.toStation.telecode);
   const resetFilters = useAppStore((s) => s.resetFilters);
 
   const beyondPresale = isBeyondPresaleWindow(trainDate);
@@ -443,7 +449,7 @@ export function TicketTable({ filteredTrains, totalCount }: TicketTableProps) {
               checked={checked}
               onChange={() => toggleTrainSelection(train)}
               onClick={(e) => e.stopPropagation()}
-              aria-label={`选择车次 ${train.train_code}`}
+              aria-label={`选择车次 ${trainRouteLabel(train)}`}
               className="h-3.5 w-3.5 rounded border-input accent-primary cursor-pointer"
             />
           );
@@ -751,6 +757,7 @@ export function TicketTable({ filteredTrains, totalCount }: TicketTableProps) {
                 clearTrainSelection();
                 openCreateTaskModal();
               }}
+              disabled={queryLoading}
               className="px-4"
             >
               <CalendarClock className="h-3.5 w-3.5" />
@@ -809,6 +816,17 @@ export function TicketTable({ filteredTrains, totalCount }: TicketTableProps) {
             </Button>
           </div>
         </div>
+      </div>
+    );
+  }
+
+  if (exactStationsOnly && !trains.some((t) => matchesStations(t, from, to))) {
+    return (
+      <div className="panel-surface flex-1 min-h-0 flex flex-col items-center justify-center gap-3 p-4 text-center text-xs">
+        <span>没有完全匹配所选车站的车次，另有 {totalCount} 趟涉及其他车站。</span>
+        <Button variant="outline" size="sm" onClick={() => setExactStationsOnly(false)}>
+          查看其他车站的车次
+        </Button>
       </div>
     );
   }

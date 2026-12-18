@@ -19,6 +19,8 @@ import type {
   NormalWaitlistCoordination,
   Station,
   StationExtensionCandidate_Serialize,
+  TaskConfig_Deserialize,
+  TrainRoute,
   TrainStop_Serialize,
 } from "../bindings";
 import { formatIpcError, ipcQueryTrainStops } from "../lib/ipc";
@@ -28,6 +30,7 @@ import {
   cn,
   isBeyondPresaleWindow,
   todayCstDate,
+  trainRouteLabel,
 } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { StationAutocomplete } from "./StationAutocomplete";
@@ -108,20 +111,12 @@ const WAITLIST_DEADLINE_PRESETS: ReadonlyArray<{
   { label: "6 小时", mins: 360 },
 ];
 
-function buildDefaultTaskName(
-  fromName: string,
-  toName: string,
-  dateStr: string,
-): string {
-  const shortDate = dateStr.length >= 10 ? dateStr.slice(5) : dateStr;
-  return `${fromName}→${toName} ${shortDate}`;
-}
-
 export function CreateTaskModal() {
   const open = useAppStore((s) => s.createTaskModalOpen);
   const closeModal = useAppStore((s) => s.closeCreateTaskModal);
   const isTauri = useAppStore((s) => s.isTauri);
   const appStatus = useAppStore((s) => s.appStatus);
+  const sessionEpoch = useAppStore((s) => s.sessionEpoch);
   const fromStation = useAppStore((s) => s.fromStation);
   const toStation = useAppStore((s) => s.toStation);
   const trainDate = useAppStore((s) => s.trainDate);
@@ -142,13 +137,9 @@ export function CreateTaskModal() {
   const loadCachedPassengers = useAppStore((s) => s.loadCachedPassengers);
   const createAlternativeGroup = useAppStore((s) => s.createAlternativeGroup);
   const createTask = useAppStore((s) => s.createTask);
+  const updateTask = useAppStore((s) => s.updateTask);
   const startTask = useAppStore((s) => s.startTask);
   const setActiveView = useAppStore((s) => s.setActiveView);
-
-  const defaultTaskName = useMemo(
-    () => buildDefaultTaskName(fromStation.name, toStation.name, trainDate),
-    [fromStation.name, toStation.name, trainDate],
-  );
 
   const [customName, setCustomName] = useState<string | null>(null);
   const [extraDates, setExtraDates] = useState<string[]>([]);
@@ -206,15 +197,15 @@ export function CreateTaskModal() {
   );
   const [stopsForTrainKey, setStopsForTrainKey] = useState<string | null>(null);
 
-  const [startingAfterCreate, setStartingAfterCreate] =
-    useState<boolean>(false);
+  const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [pendingStartTaskId, setPendingStartTaskId] = useState<string | null>(
     null,
   );
 
   const minDate = todayCstDate();
-  const loggedIn = appStatus?.session.logged_in ?? false;
+  const account = appStatus?.session.logged_in ? appStatus.session.account_id : null;
+  const loggedIn = Boolean(account);
   const maintenanceNotice = appStatus?.maintenance_notice ?? null;
   const prevOpenRef = useRef<boolean>(false);
 
@@ -242,47 +233,35 @@ export function CreateTaskModal() {
     [activeDates],
   );
 
-  useEffect(() => {
-    setPendingDateInput(trainDate);
-  }, [trainDate]);
-
-  useEffect(() => {
-    setExtFrom(fromStation);
-    setExtTo(toStation);
-    setExtensions([]);
-    setDiscoveredStops([]);
-    setStopsForTrainKey(null);
-    setStopsError(null);
-    setPendingStartTaskId(null);
-  }, [fromStation, toStation]);
-
   // Auto-load cached/online passengers and auto-fill release time when modal opens
   useEffect(() => {
     const justOpened = !prevOpenRef.current && open;
     prevOpenRef.current = open;
 
     if (!open) {
+      setExtensions([]);
+      setMultiStationEnabled(false);
       setFormError(null);
       setPendingStartTaskId(null);
       return;
     }
 
-    if (justOpened) {
-      if (
-        !referenceSourceDate &&
-        !hasBeyondPresaleDate &&
-        earliestSelectedReleaseMs !== null &&
-        earliestSelectedReleaseMs > Date.now()
-      ) {
-        setSaleStartEnabled(true);
-        setSaleStartLocal(formatCstDateTimeLocal(earliestSelectedReleaseMs));
-        setAutoFilledSaleStart(true);
-      } else {
-        setAutoFilledSaleStart(false);
-        if (!hasBeyondPresaleDate && !referenceSourceDate) {
-          setSaleStartEnabled(false);
-          setSaleStartLocal("");
-        }
+    if (!justOpened) return;
+
+    if (
+      !referenceSourceDate &&
+      !hasBeyondPresaleDate &&
+      earliestSelectedReleaseMs !== null &&
+      earliestSelectedReleaseMs > Date.now()
+    ) {
+      setSaleStartEnabled(true);
+      setSaleStartLocal(formatCstDateTimeLocal(earliestSelectedReleaseMs));
+      setAutoFilledSaleStart(true);
+    } else {
+      setAutoFilledSaleStart(false);
+      if (!hasBeyondPresaleDate && !referenceSourceDate) {
+        setSaleStartEnabled(false);
+        setSaleStartLocal("");
       }
     }
 
@@ -306,17 +285,23 @@ export function CreateTaskModal() {
     fetchPassengers,
   ]);
 
-  // Close on Escape key
+  function dismiss() {
+    if (submitting) return;
+    if (pendingStartTaskId) {
+      setCustomName(null);
+      setActiveView("tasks");
+    }
+    closeModal();
+  }
+
   useEffect(() => {
-    if (!open) return;
+    if (!open || submitting) return;
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") {
-        closeModal();
-      }
+      if (e.key === "Escape") dismiss();
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, closeModal]);
+  }, [open, submitting, pendingStartTaskId, closeModal, setActiveView]);
 
   useEffect(() => {
     if (!open) return;
@@ -329,14 +314,6 @@ export function CreateTaskModal() {
     selectedEntries.length === 0 ||
     hasBeyondPresaleDate ||
     referenceSourceDate !== null;
-  const uniqueTrainCodes = useMemo(() => {
-    const codes = new Set<string>();
-    for (const [, train] of selectedEntries) {
-      codes.add(train.train_code);
-    }
-    return Array.from(codes);
-  }, [selectedEntries]);
-
   const selectedPassengers = useMemo(
     () => passengers.filter((p) => selectedPassengerKeys.includes(p.id_key)),
     [passengers, selectedPassengerKeys],
@@ -355,7 +332,7 @@ export function CreateTaskModal() {
   }, [open, firstSelectedKey, stopsForTrainKey]);
 
   const stopMeta = useMemo(() => {
-    if (!firstSelectedTrain || discoveredStops.length === 0) {
+    if (!firstSelectedTrain || firstSelectedKey !== stopsForTrainKey || discoveredStops.length === 0) {
       return {
         boardingIdx: -1,
         alightingIdx: -1,
@@ -366,34 +343,21 @@ export function CreateTaskModal() {
       };
     }
 
-    let boardingIdx = discoveredStops.findIndex(
-      (s) =>
-        (Boolean(s.station_code) &&
-          s.station_code === firstSelectedTrain.from_station_code) ||
-        s.station_name === firstSelectedTrain.from_station_name,
+    const boardingIdx = discoveredStops.findIndex(
+      (stop) => stop.station_code === firstSelectedTrain.from_station_code,
     );
-    if (boardingIdx === -1) {
-      boardingIdx = discoveredStops.findIndex((s) =>
-        s.station_name.includes(fromStation.name),
-      );
-    }
-
-    let alightingIdx = discoveredStops.findIndex(
-      (s) =>
-        (Boolean(s.station_code) &&
-          s.station_code === firstSelectedTrain.to_station_code) ||
-        s.station_name === firstSelectedTrain.to_station_name,
+    const alightingIdx = discoveredStops.findIndex(
+      (stop) => stop.station_code === firstSelectedTrain.to_station_code,
     );
-    if (alightingIdx === -1) {
-      alightingIdx = discoveredStops.findIndex((s) =>
-        s.station_name.includes(toStation.name),
-      );
-    }
 
     const suggestions: Array<{
       label: string;
       candidate: StationExtensionCandidate_Serialize;
     }> = [];
+
+    if (boardingIdx < 0 || alightingIdx <= boardingIdx) {
+      return { boardingIdx, alightingIdx, suggestions };
+    }
 
     if (boardingIdx > 0) {
       const boardingStop = discoveredStops[boardingIdx]!;
@@ -421,7 +385,7 @@ export function CreateTaskModal() {
       }
     }
 
-    if (alightingIdx >= 0 && alightingIdx < discoveredStops.length - 1) {
+    if (alightingIdx < discoveredStops.length - 1) {
       const succeeding = discoveredStops.slice(
         alightingIdx + 1,
         alightingIdx + 3,
@@ -444,10 +408,17 @@ export function CreateTaskModal() {
     }
 
     return { boardingIdx, alightingIdx, suggestions };
-  }, [discoveredStops, firstSelectedTrain, fromStation.name, toStation.name]);
+  }, [discoveredStops, firstSelectedTrain, firstSelectedKey, stopsForTrainKey]);
 
   if (!open) return null;
 
+  const pairs = new Set(selectedEntries.map(([, train]) =>
+    `${train.from_station_name}→${train.to_station_name}`,
+  ));
+  const trip = pairs.size > 1
+    ? `${pairs.size} 个乘车区间`
+    : [...pairs][0] ?? `${fromStation.name}→${toStation.name}`;
+  const defaultTaskName = `${trip} ${trainDate.slice(5)}`;
   const taskName = customName ?? defaultTaskName;
 
   function handleAddExtraDate() {
@@ -581,7 +552,7 @@ export function CreateTaskModal() {
   }
 
   async function submitTask(startImmediately: boolean) {
-    if (selectedPassengers.length === 0 || selectedSeats.length === 0) return;
+    if (!account || selectedPassengers.length === 0 || selectedSeats.length === 0) return;
     setFormError(null);
 
     const startTrimmed = departureTimeStart.trim();
@@ -637,29 +608,30 @@ export function CreateTaskModal() {
       ? Number.parseInt(multiMaxExtraStr.trim(), 10)
       : null;
 
-    setStartingAfterCreate(startImmediately);
-    try {
-      if (startImmediately && pendingStartTaskId) {
-        const retryErr = await startTask(pendingStartTaskId);
-        if (retryErr) {
-          setFormError(`任务已保存，启动失败：${retryErr}`);
-          return;
-        }
-        setPendingStartTaskId(null);
-        setCustomName(null);
-        setActiveView("tasks");
-        closeModal();
-        return;
-      }
+    const routes = new Map<string, TrainRoute>();
+    for (const [, train] of selectedEntries) {
+      const key = `${train.train_code}:${train.from_station_code}:${train.to_station_code}`;
+      routes.set(key, {
+        train_code: train.train_code,
+        from_station: train.from_station_code,
+        from_station_name: train.from_station_name,
+        to_station: train.to_station_code,
+        to_station_name: train.to_station_name,
+      });
+    }
 
-      const { task: created, error: createError } = await createTask({
+    setSubmitting(true);
+    try {
+      const config: TaskConfig_Deserialize = {
+        account_id: account,
         name: taskName.trim() || defaultTaskName,
         train_dates: activeDates,
         from_station: fromStation.telecode,
         from_station_name: fromStation.name,
         to_station: toStation.telecode,
         to_station_name: toStation.name,
-        train_codes: uniqueTrainCodes,
+        train_codes: [...new Set(selectedEntries.map(([, train]) => train.train_code))],
+        train_routes: [...routes.values()],
         departure_time_start: showTimeWindowSection ? normalizedStart : null,
         departure_time_end: showTimeWindowSection ? normalizedEnd : null,
         train_types: showTimeWindowSection ? selectedTrainTypes : [],
@@ -704,7 +676,7 @@ export function CreateTaskModal() {
             parsedMultiMax !== null && Number.isFinite(parsedMultiMax)
               ? Math.max(0, parsedMultiMax)
               : null,
-          extensions,
+          extensions: multiStationEnabled ? extensions : [],
         },
         partial_submit: {
           enabled: partialEnabled,
@@ -713,34 +685,48 @@ export function CreateTaskModal() {
             Math.min(selectedPassengers.length, partialMinPassengers),
           ),
         },
-      });
+      };
 
-      if (createError || !created) {
-        setFormError(createError ?? "创建任务失败，请检查配置参数后重试");
-        return;
-      }
-
-      if (startImmediately) {
-        const startError = await startTask(created.id);
-        if (startError) {
-          setPendingStartTaskId(created.id);
-          setFormError(`任务已创建并保存，但启动失败：${startError}`);
+      let taskId = pendingStartTaskId;
+      if (taskId) {
+        const updated = await updateTask(taskId, config);
+        if (!updated) {
+          setFormError("未能保存修改，原任务未重新启动。请检查配置后重试。");
           return;
         }
-        setActiveView("tasks");
+      } else {
+        const { task, error } = await createTask(config);
+        if (!task) {
+          setFormError(error ?? "创建任务失败，请检查配置参数后重试");
+          return;
+        }
+        taskId = task.id;
       }
+
+      if (sessionEpoch !== useAppStore.getState().sessionEpoch) return;
+      if (startImmediately) {
+        const startError = await startTask(taskId);
+        if (sessionEpoch !== useAppStore.getState().sessionEpoch) return;
+        if (startError) {
+          setPendingStartTaskId(taskId);
+          setFormError(`任务已保存。${startError}`);
+          return;
+        }
+      }
+      if (startImmediately || pendingStartTaskId) setActiveView("tasks");
 
       setPendingStartTaskId(null);
       setCustomName(null);
       closeModal();
     } finally {
-      setStartingAfterCreate(false);
+      setSubmitting(false);
     }
   }
 
-  const busy = taskMutationId !== null || startingAfterCreate;
+  const busy = taskMutationId !== null || submitting;
   const canSubmit =
     isTauri &&
+    loggedIn &&
     !busy &&
     selectedPassengers.length > 0 &&
     selectedSeats.length > 0 &&
@@ -750,23 +736,25 @@ export function CreateTaskModal() {
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-[2px] p-4"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) closeModal();
+        if (e.target === e.currentTarget) dismiss();
       }}
     >
       <div
         role="dialog"
         aria-modal="true"
-        aria-label="创建抢票任务"
+        aria-label={pendingStartTaskId ? "编辑已保存的任务" : "创建抢票任务"}
+        aria-busy={submitting}
+        inert={submitting}
         className="popover-surface max-w-2xl w-[92vw] max-h-[88vh] overflow-y-auto p-5 flex flex-col gap-4 select-none"
       >
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-border pb-3">
           <div>
             <h2 className="text-[15px] font-semibold text-foreground">
-              新建抢票任务
+              {pendingStartTaskId ? "编辑已保存的任务" : "新建抢票任务"}
             </h2>
             <p className="text-[11.5px] text-muted-foreground mt-0.5">
-              行程：
+              查询区间：
               <strong className="text-foreground font-medium">
                 {fromStation.name} → {toStation.name}
               </strong>{" "}
@@ -775,7 +763,7 @@ export function CreateTaskModal() {
           </div>
           <button
             type="button"
-            onClick={closeModal}
+            onClick={dismiss}
             className="rounded-lg p-1 text-muted-foreground hover:bg-muted hover:text-foreground transition-colors cursor-pointer"
             aria-label="关闭弹窗"
           >
@@ -799,7 +787,7 @@ export function CreateTaskModal() {
             </label>
             <div className="flex flex-col gap-1">
               <span className="text-[11.5px] font-medium text-muted-foreground">
-                行程区间
+                查询车站
               </span>
               <Badge variant="outline" className="h-8 px-3 text-xs">
                 {fromStation.name} ({fromStation.telecode}) → {toStation.name} (
@@ -812,7 +800,7 @@ export function CreateTaskModal() {
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center gap-2">
               <span className="text-[11.5px] font-medium text-foreground">
-                目标车次
+                目标车次与乘车区间（适用于全部日期）
               </span>
               {referenceSourceDate && selectedEntries.length > 0 ? (
                 <span className="inline-flex items-center gap-1 rounded bg-sky-500/12 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700 dark:text-sky-300">
@@ -824,7 +812,7 @@ export function CreateTaskModal() {
             <div className="flex flex-wrap items-center gap-1.5">
               {selectedEntries.length === 0 ? (
                 <Badge variant="secondary" className="text-[11px] py-1 px-2.5">
-                  不限车次（匹配全部符合席别车次）
+                  不限车次（仅限 {fromStation.name} → {toStation.name}）
                 </Badge>
               ) : (
                 selectedEntries.map(([key, train]) => (
@@ -832,7 +820,7 @@ export function CreateTaskModal() {
                     key={key}
                     className="inline-flex items-center gap-1.5 rounded-md bg-primary/10 px-2 py-1 font-mono text-[11px] font-semibold text-primary ring-1 ring-inset ring-primary/25 dark:text-blue-300"
                   >
-                    <span>{train.train_code}</span>
+                    <span>{trainRouteLabel(train)}</span>
                     <span className="text-[10px] font-normal text-muted-foreground">
                       {train.start_time}
                     </span>
@@ -840,7 +828,7 @@ export function CreateTaskModal() {
                       type="button"
                       onClick={() => removeTrainSelection(key)}
                       className="text-muted-foreground hover:text-destructive cursor-pointer"
-                      aria-label={`移除车次 ${train.train_code}`}
+                      aria-label={`移除车次 ${trainRouteLabel(train)}`}
                     >
                       <X className="h-3 w-3" />
                     </button>
@@ -1012,11 +1000,16 @@ export function CreateTaskModal() {
 
               {selectedEntries.length > 0 ? (
                 <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/60 pt-2">
-                  <Switch
-                    checked={fallbackToTimeWindow}
-                    onCheckedChange={setFallbackToTimeWindow}
-                    label="指定车次无票或调图时，自动抢该时段内其他车次"
-                  />
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <Switch
+                      checked={fallbackToTimeWindow}
+                      onCheckedChange={setFallbackToTimeWindow}
+                      label="指定车次无票或调图时，改抢时段内其他车次"
+                    />
+                    <span className="text-[11px] text-muted-foreground">
+                      仅限 {fromStation.name} → {toStation.name}
+                    </span>
+                  </div>
                   {fallbackToTimeWindow ? (
                     <div className="flex items-center gap-1.5">
                       <Button
@@ -1055,7 +1048,7 @@ export function CreateTaskModal() {
             <button
               type="button"
               onClick={() => void fetchPassengers()}
-              disabled={!isTauri || passengersLoading}
+              disabled={!isTauri || !loggedIn || passengersLoading}
               className="inline-flex items-center gap-1 text-[11px] font-medium text-primary hover:underline cursor-pointer disabled:opacity-45"
             >
               {passengersLoading ? (
@@ -1088,7 +1081,7 @@ export function CreateTaskModal() {
                   variant="outline"
                   size="xs"
                   onClick={() => void fetchPassengers()}
-                  disabled={!isTauri || passengersLoading}
+                  disabled={!isTauri || !loggedIn || passengersLoading}
                 >
                   <Users className="h-3 w-3" />
                   <span>立即拉取</span>
@@ -1203,7 +1196,7 @@ export function CreateTaskModal() {
                 label="发现新临客自动纳入抢票"
               />
               <span className="text-[10.5px] text-muted-foreground">
-                刷票时比对首轮车次，发现铁路新加开临客立即提醒并自动纳入尝试下单
+                新临客仅匹配查询区间 {fromStation.name} → {toStation.name}
               </span>
             </div>
           ) : null}
@@ -1518,7 +1511,7 @@ export function CreateTaskModal() {
                         <span className="text-[11px] text-muted-foreground">
                           参考{" "}
                           <span className="font-mono font-semibold text-foreground">
-                            {firstSelectedTrain.train_code}
+                            {trainRouteLabel(firstSelectedTrain)}
                           </span>{" "}
                           经停站自动推荐相邻跨站区间
                         </span>
@@ -1579,6 +1572,11 @@ export function CreateTaskModal() {
                         </div>
                       ) : null}
 
+                      {discoveredStops.length > 0 && stopMeta.suggestions.length === 0 && (
+                        <span className="text-[11px] text-muted-foreground">
+                          未找到能确认站序的相邻扩展区间
+                        </span>
+                      )}
                       {discoveredStops.length > 0 ? (
                         <details className="group/stops">
                           <summary className="inline-flex items-center gap-1 text-[10.5px] text-muted-foreground hover:text-foreground cursor-pointer list-none">
@@ -1698,6 +1696,13 @@ export function CreateTaskModal() {
           </div>
         </details>
 
+        {multiStationEnabled && extensions.length > 0 && (
+          <p className="text-[11px] text-amber-700 dark:text-amber-300">
+            买长乘短候选（经停站校验通过后尝试）：
+            {extensions.map((ext) => `${ext.from_station_name} → ${ext.to_station_name}`).join("、")}
+          </p>
+        )}
+
         {/* Inline Error Banner */}
         {formError ? (
           <div
@@ -1719,9 +1724,9 @@ export function CreateTaskModal() {
                 : `已就绪：${selectedPassengers.length} 位乘车人 · ${selectedSeats.length} 种席别`}
           </span>
 
-          <div className="flex items-center gap-2">
-            <Button variant="ghost" size="sm" onClick={closeModal}>
-              取消
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="ghost" size="sm" onClick={dismiss}>
+              {pendingStartTaskId ? "放弃修改，查看任务" : "取消"}
             </Button>
             <Button
               variant="outline"
@@ -1730,7 +1735,7 @@ export function CreateTaskModal() {
               onClick={() => void submitTask(false)}
             >
               <Save className="h-3.5 w-3.5" />
-              <span>创建并保存任务</span>
+              <span>{pendingStartTaskId ? "保存修改" : "创建并保存任务"}</span>
             </Button>
             <Button
               variant="default"
@@ -1743,7 +1748,7 @@ export function CreateTaskModal() {
               ) : (
                 <Play className="h-3.5 w-3.5" />
               )}
-              <span>创建并立即开抢</span>
+              <span>{pendingStartTaskId ? "保存并重试启动" : "创建并立即开抢"}</span>
             </Button>
           </div>
         </div>

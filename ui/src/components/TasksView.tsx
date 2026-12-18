@@ -50,6 +50,7 @@ export function TasksView() {
   const payActionBusy = useAppStore((s) => s.payActionBusy);
   const postPayChecking = useAppStore((s) => s.postPayChecking);
 
+  const queryBusy = useAppStore((s) => s.queryLoading || s.sampleLoading);
   const openCreateTaskModal = useAppStore((s) => s.openCreateTaskModal);
   const refreshTasks = useAppStore((s) => s.refreshTasks);
   const startTask = useAppStore((s) => s.startTask);
@@ -126,6 +127,7 @@ export function TasksView() {
             variant="default"
             size="sm"
             onClick={openCreateTaskModal}
+            disabled={queryBusy}
           >
             <Plus className="h-3.5 w-3.5" />
             <span>新建抢票任务</span>
@@ -259,6 +261,8 @@ export function TasksView() {
               (task.config.sale_start_at_ms !== null &&
                 task.config.sale_start_at_ms > Date.now()) ||
               task.config.train_dates.some((d) => isBeyondPresaleWindow(d));
+            const routes = task.config.train_routes;
+            const queryPair = `${task.config.from_station_name} → ${task.config.to_station_name}`;
             const hasTimeWindow = Boolean(
               task.config.departure_time_start ||
                 task.config.departure_time_end,
@@ -330,18 +334,23 @@ export function TasksView() {
                     </div>
 
                     <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11.5px] text-muted-foreground">
-                      <span className="font-semibold text-foreground">
-                        {task.config.from_station_name} →{" "}
-                        {task.config.to_station_name}
-                      </span>
                       <span className="font-mono tabular-nums">
                         {task.config.train_dates.join(" / ")}
                       </span>
-                      <span className="font-mono">
-                        {task.config.train_codes.length > 0
-                          ? task.config.train_codes.join("、")
-                          : "不限车次"}
-                      </span>
+                      {routes.length > 0 ? (
+                        routes.map((route) => (
+                          <span
+                            key={`${route.train_code}:${route.from_station}:${route.to_station}`}
+                            className="font-semibold text-foreground"
+                          >
+                            {route.train_code} {route.from_station_name} → {route.to_station_name}
+                          </span>
+                        ))
+                      ) : (
+                        <span className="font-semibold text-foreground">
+                          {task.config.train_codes.join("、") || "不限车次"} {queryPair}
+                        </span>
+                      )}
                     </div>
                   </div>
 
@@ -427,8 +436,11 @@ export function TasksView() {
                   ) : null}
                   {task.config.fallback_to_time_window ? (
                     <span className="rounded bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
-                      兜底匹配
+                      兜底匹配 {queryPair}
                     </span>
+                  ) : null}
+                  {task.config.watch_new_trains && task.config.auto_enroll_new_trains ? (
+                    <span>新临客 {queryPair}</span>
                   ) : null}
                   {task.config.sale_start_at_ms !== null ? (
                     <span className="font-mono text-primary">
@@ -443,7 +455,11 @@ export function TasksView() {
                     </span>
                   ) : null}
                   {task.config.multi_station.enabled ? (
-                    <span>买长乘短</span>
+                    <span>
+                      买长乘短候选 {task.config.multi_station.extensions.map(
+                        (ext) => `${ext.from_station_name} → ${ext.to_station_name}`,
+                      ).join("、") || "无"}
+                    </span>
                   ) : null}
                 </div>
 

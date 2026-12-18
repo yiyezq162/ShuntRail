@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "vite build",
     "preview": "vite preview --port 1420 --strictPort",
+    "test:booking": "node --test tests/booking-ui.test.mjs",
     "test:cashier": "node --test ../src-tauri/tests/cashier-dom.test.cjs",
     "typecheck": "tsc --noEmit"
   },

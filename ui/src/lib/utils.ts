@@ -249,6 +249,14 @@ export function matchesTimeWindow(
   }
 }
 
+export function matchesStations(train: TrainTicket, from: string, to: string): boolean {
+  return train.from_station_code === from && train.to_station_code === to;
+}
+
+export function trainRouteLabel(train: TrainTicket): string {
+  return `${train.train_code} ${train.from_station_name} → ${train.to_station_name}`;
+}
+
 export function getTrainSelectionKey(train: TrainTicket): string {
   return `${train.train_no}::${train.train_code}::${train.from_station_code}::${train.to_station_code}::${train.query_date}`;
 }
