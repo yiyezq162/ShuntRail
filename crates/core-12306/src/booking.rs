@@ -88,6 +88,17 @@ pub enum WaitOrderOutcome {
 pub struct CompletedOrderLookup {
     pub paid: Vec<String>,
     pub cancelled: Vec<String>,
+    seat_labels: HashMap<String, String>,
+}
+
+impl CompletedOrderLookup {
+    // Status-only history can verify an already known order number. When the
+    // railway also returns seats, contradictory evidence must not clear it.
+    pub fn seat_conflicts(&self, number: &str, expected: SeatType) -> bool {
+        self.seat_labels
+            .get(number)
+            .is_some_and(|label| label != expected.display_name_zh())
+    }
 }
 
 pub struct ReconciliationOrderHistory {
@@ -1045,6 +1056,9 @@ fn parse_completed_order_lookup(body: &Value) -> Result<CompletedOrderLookup, Co
         else {
             continue;
         };
+        if let Some(label) = order_seat_label(tickets) {
+            lookup.seat_labels.insert(number.to_owned(), label);
+        }
         // A partially refunded order may still contain paid tickets.
         let mut statuses = tickets
             .iter()
@@ -1110,6 +1124,41 @@ fn has_error_messages(body: &Value) -> bool {
     }
 }
 
+// Only a complete, uniform set of tickets may produce a single seat label.
+// Mixed labels remain visible on external orders, including no-seat warnings.
+fn order_seat_label(tickets: &[Value]) -> Option<String> {
+    let mut labels = Vec::new();
+    let mut missing = false;
+    for ticket in tickets {
+        let label = if ["seat_type_name", "seat_name", "seat_no"]
+            .iter()
+            .filter_map(|key| text(ticket, key))
+            .any(|seat| seat.contains("无座") || seat.contains("无席"))
+        {
+            SeatType::NoSeat.display_name_zh()
+        } else if let Some(name) = text(ticket, "seat_type_name") {
+            name
+        } else {
+            missing = true;
+            continue;
+        };
+        if !labels.contains(&label) {
+            labels.push(label);
+        }
+    }
+    if labels.is_empty() {
+        return None;
+    }
+    if missing {
+        return Some(if labels.contains(&SeatType::NoSeat.display_name_zh()) {
+            "含无座".into()
+        } else {
+            String::new()
+        });
+    }
+    Some(labels.join("、"))
+}
+
 fn parse_unpaid_order(raw: &Value) -> Result<UnpaidOrder, CoreError> {
     let order_no = text(raw, "sequence_no").ok_or(BAD_UNPAID)?;
     let tickets = raw["tickets"]
@@ -1132,12 +1181,10 @@ fn parse_unpaid_order(raw: &Value) -> Result<UnpaidOrder, CoreError> {
     for ticket in tickets {
         let train = &ticket["stationTrainDTO"];
         if text(train, "station_train_code") != Some(train_code)
-            || from_code.map_or(text(train, "from_station_name") != Some(from), |code| {
-                text(train, "from_station_telecode") != Some(code)
-            })
-            || to_code.map_or(text(train, "to_station_name") != Some(to), |code| {
-                text(train, "to_station_telecode") != Some(code)
-            })
+            || text(train, "from_station_telecode") != from_code
+            || text(train, "to_station_telecode") != to_code
+            || text(train, "from_station_name").or(from_code) != Some(from)
+            || text(train, "to_station_name").or(to_code) != Some(to)
             || parsed_boarding_date(&ticket["train_date"]).as_deref() != Some(&date)
         {
             return Err(BAD_UNPAID);
@@ -1148,16 +1195,6 @@ fn parse_unpaid_order(raw: &Value) -> Result<UnpaidOrder, CoreError> {
                 .to_owned(),
         );
     }
-    let seat_type_name = if tickets.iter().any(|ticket| {
-        ["seat_type_name", "seat_name", "seat_no"]
-            .iter()
-            .filter_map(|key| text(ticket, key))
-            .any(|seat| seat.contains("无座") || seat.contains("无席"))
-    }) {
-        "无座"
-    } else {
-        text(first, "seat_type_name").unwrap_or_default()
-    };
     let price = unpaid_price_fen(raw, tickets).map(|fen| format!("{}.{:02}", fen / 100, fen % 100));
     Ok(UnpaidOrder {
         order_no: order_no.to_owned(),
@@ -1167,7 +1204,7 @@ fn parse_unpaid_order(raw: &Value) -> Result<UnpaidOrder, CoreError> {
         to_station_name: to.to_owned(),
         from_station_code: from_code.map(str::to_owned),
         to_station_code: to_code.map(str::to_owned),
-        seat_type_name: seat_type_name.to_owned(),
+        seat_type_name: order_seat_label(tickets).unwrap_or_default(),
         passenger_names: names,
         total_price: price,
         status_text: text(first, "ticket_status_name")

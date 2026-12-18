@@ -33,6 +33,15 @@ const fn default_jitter() -> u32 {
     200
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct TrainRoute {
+    pub train_code: String,
+    pub from_station: String,
+    pub from_station_name: String,
+    pub to_station: String,
+    pub to_station_name: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Type)]
 pub struct TaskConfig {
     pub name: String,
@@ -44,6 +53,8 @@ pub struct TaskConfig {
     pub to_station: String,
     pub to_station_name: String,
     pub train_codes: Vec<String>,
+    #[serde(default)]
+    pub train_routes: Vec<TrainRoute>,
     #[serde(default)]
     pub departure_time_start: Option<String>,
     #[serde(default)]
@@ -136,6 +147,13 @@ pub struct WaitlistOrderCandidate {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct VerifiedExtensionBase {
+    pub train_date: String,
+    pub from_station: String,
+    pub to_station: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct OrderIntent {
     pub id: String,
     pub task_id: String,
@@ -154,6 +172,8 @@ pub struct OrderIntent {
     pub seat_type: SeatType,
     #[serde(default)]
     pub waitlist_candidates: Vec<WaitlistOrderCandidate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_extension_base: Option<VerifiedExtensionBase>,
     pub passenger_names: Vec<String>,
     pub reason: Option<String>,
     pub created_at_ms: i64,

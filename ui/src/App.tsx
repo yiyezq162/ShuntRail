@@ -27,7 +27,9 @@ import { SEAT_META, trainHasAvailableSeat, trainHasWaitlist } from "./lib/seatMa
 import {
   classifyTrainType,
   isPayPhaseActive,
+  matchesStations,
   matchesTimeWindow,
+  trainRouteLabel,
 } from "./lib/utils";
 import { useAppStore } from "./store/useAppStore";
 
@@ -36,6 +38,7 @@ export function App() {
   const activeView = useAppStore((s) => s.activeView);
   const setActiveView = useAppStore((s) => s.setActiveView);
   const initializeApp = useAppStore((s) => s.initializeApp);
+  const refreshAppStatus = useAppStore((s) => s.refreshAppStatus);
   const pollMonitoringState = useAppStore((s) => s.pollMonitoringState);
   const pollStartupAndLoginStatus = useAppStore(
     (s) => s.pollStartupAndLoginStatus,
@@ -69,6 +72,11 @@ export function App() {
   const dismissPayTakeover = useAppStore((s) => s.dismissPayTakeover);
   const dismissCancelledOrder = useAppStore((s) => s.dismissCancelledOrder);
 
+  const modalOpen = useAppStore((s) => s.createTaskModalOpen);
+  const queryBusy = useAppStore((s) => s.queryLoading || s.sampleLoading);
+  const taskFormKey = useAppStore((s) =>
+    [s.sessionEpoch, s.fromStation.telecode, s.toStation.telecode, s.trainDate, s.purposeCode].join(":"),
+  );
   const fromStation = useAppStore((s) => s.fromStation);
   const toStation = useAppStore((s) => s.toStation);
   const trains = useAppStore((s) => s.trains);
@@ -104,6 +112,19 @@ export function App() {
     }, 1500);
     return () => window.clearInterval(intervalId);
   }, [isTauri, hasMonitoringTask, pollMonitoringState]);
+
+  // The engine can expire the session even when there is no monitoring task.
+  const loggedIn = appStatus?.session.logged_in;
+  useEffect(() => {
+    if (!isTauri || !loggedIn || hasMonitoringTask) return;
+    const refresh = () => void refreshAppStatus(true);
+    const intervalId = window.setInterval(refresh, 15000);
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", refresh);
+    };
+  }, [isTauri, loggedIn, hasMonitoringTask, refreshAppStatus]);
 
   const payPhaseActive = Boolean(
     paySession && isPayPhaseActive(paySession.phase),
@@ -203,8 +224,7 @@ export function App() {
 
       if (
         exactStationsOnly &&
-        (train.from_station_code !== fromStation.telecode ||
-          train.to_station_code !== toStation.telecode)
+        !matchesStations(train, fromStation.telecode, toStation.telecode)
       ) {
         return false;
       }
@@ -224,8 +244,8 @@ export function App() {
   ]);
 
   const selectedEntries = Object.entries(selectedTrains);
-  const visibleSelectedPills = selectedEntries.slice(0, 5);
-  const overflowSelectedCount = Math.max(0, selectedEntries.length - 5);
+  const visibleTrains = useMemo(() => new Set(filteredTrains), [filteredTrains]);
+  const hiddenCount = selectedEntries.filter(([, train]) => !visibleTrains.has(train)).length;
 
   return (
     <div className="h-screen overflow-hidden flex flex-col select-none bg-background text-foreground">
@@ -458,7 +478,7 @@ export function App() {
       ) : null}
 
       {/* Main Workspace Split */}
-      <main className="flex-1 min-h-0 flex gap-3 p-3 pt-2.5">
+      <main inert={modalOpen} className="flex-1 min-h-0 flex gap-3 p-3 pt-2.5">
         <div className="flex-1 min-w-0 flex flex-col gap-2.5">
           {activeView === "tickets" ? (
             <>
@@ -470,45 +490,45 @@ export function App() {
                 filteredTrains={filteredTrains}
                 totalCount={trains.length}
               />
-              {/* Sleek 48px Floating Selection Action Bar */}
-              <div className="panel-surface h-12 shrink-0 px-3 flex items-center justify-between gap-3 overflow-hidden">
+              <div className="panel-surface min-h-12 shrink-0 px-3 py-2 flex flex-wrap items-center justify-between gap-2">
                 {selectedEntries.length > 0 ? (
                   <>
-                    <div className="flex items-center gap-2 min-w-0 overflow-hidden">
+                    <div className="flex flex-1 basis-72 items-center gap-2 min-w-0">
                       <span className="text-xs font-semibold text-foreground whitespace-nowrap">
                         已选{" "}
                         <span className="font-mono text-primary tabular-nums">
                           {selectedEntries.length}
                         </span>{" "}
                         趟车次
+                        {hiddenCount > 0 && (
+                          <span className="block text-[10px] text-amber-700 dark:text-amber-300">
+                            含筛选外 {hiddenCount} 趟
+                          </span>
+                        )}
                       </span>
 
-                      <div className="flex items-center gap-1.5 min-w-0 overflow-hidden">
-                        {visibleSelectedPills.map(([key, train]) => (
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-h-20 overflow-y-auto">
+                        {selectedEntries.map(([key, train]) => (
                           <span
                             key={key}
                             className="inline-flex items-center gap-1 rounded-md bg-primary/10 px-2 py-0.5 font-mono text-[11px] font-semibold text-primary ring-1 ring-inset ring-primary/25 dark:text-blue-300 shrink-0"
                           >
-                            <span>{train.train_code}</span>
+                            <span>{trainRouteLabel(train)}</span>
+                            {!visibleTrains.has(train) && <span>（筛选外）</span>}
                             <button
                               type="button"
                               onClick={() => removeTrainSelection(key)}
                               className="text-muted-foreground hover:text-destructive cursor-pointer"
-                              aria-label={`移除车次 ${train.train_code}`}
+                              aria-label={`移除车次 ${trainRouteLabel(train)}`}
                             >
                               <X className="h-3 w-3" />
                             </button>
                           </span>
                         ))}
-                        {overflowSelectedCount > 0 ? (
-                          <span className="rounded-md bg-muted px-1.5 py-0.5 font-mono text-[11px] font-medium text-muted-foreground shrink-0">
-                            +{overflowSelectedCount}
-                          </span>
-                        ) : null}
                       </div>
                     </div>
 
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 ml-auto">
                       <Button
                         variant="ghost"
                         size="xs"
@@ -522,6 +542,7 @@ export function App() {
                         variant="default"
                         size="sm"
                         onClick={openCreateTaskModal}
+                        disabled={queryBusy}
                         className="font-semibold px-3.5"
                       >
                         <span>一键创建抢票任务</span>
@@ -538,6 +559,7 @@ export function App() {
                       variant="outline"
                       size="sm"
                       onClick={openCreateTaskModal}
+                      disabled={queryBusy}
                       className="shrink-0"
                     >
                       <Plus className="h-3.5 w-3.5 text-primary" />
@@ -559,7 +581,7 @@ export function App() {
         <LogDock />
       </main>
 
-      <CreateTaskModal />
+      <CreateTaskModal key={taskFormKey} />
       <ToastContainer />
     </div>
   );

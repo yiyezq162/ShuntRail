@@ -100,7 +100,7 @@ export function QueryFilterToolbar({
     timeWindow !== "ALL" ||
     onlyAvailable ||
     onlyWaitlist ||
-    exactStationsOnly;
+    !exactStationsOnly;
 
   return (
     <section className="shrink-0">
@@ -352,7 +352,7 @@ export function QueryFilterToolbar({
             role="switch"
             aria-checked={exactStationsOnly}
             onClick={() => setExactStationsOnly(!exactStationsOnly)}
-            title="仅显示与所选出发站、到达站完全一致的车次（排除同城其他车站）"
+            title="仅显示与所选出发站、到达站完全一致的车次（开启后移除其他车站的选择）"
             className={cn(
               "inline-flex h-6.5 items-center gap-1 rounded-md px-2 text-[10.5px] font-medium transition-all duration-150 cursor-pointer whitespace-nowrap",
               exactStationsOnly

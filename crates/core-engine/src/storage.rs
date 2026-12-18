@@ -932,6 +932,14 @@ impl Storage {
             if !unknown {
                 return Err(StorageError::Conflict("下单记录已变化，请重新核对"));
             }
+            if intent.status == OrderIntentStatus::ConfirmedOrder && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM order_intents
+                 WHERE account_id=?1 AND intent_type=?2 AND order_no=?3 AND status='ConfirmedOrder')",
+                params![intent.account_id, intent.intent_type, intent.order_no],
+                |row| row.get::<_, bool>(0),
+            )? {
+                return Err(StorageError::Conflict("铁路订单已关联其他下单记录，请人工核对"));
+            }
             save_intent(&tx, intent)?;
             if let Some(mut task) = get_task(&tx, &intent.task_id)? {
                 if intent.status == OrderIntentStatus::ConfirmedOrder {
@@ -1127,17 +1135,19 @@ impl Storage {
         account: &str,
         order_no: &str,
     ) -> Result<Option<OrderIntent>> {
-        let json: Option<String> = self
-            .connection
-            .query_row(
-                "SELECT payload_json FROM order_intents
+        let mut intents = read_intents(
+            &self.connection,
+            "SELECT payload_json FROM order_intents
              WHERE account_id=?1 AND order_no=?2 AND status='ConfirmedOrder'
-             AND intent_type='normal_booking' ORDER BY updated_at DESC LIMIT 1",
-                params![account, order_no],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(json.map(|value| serde_json::from_str(&value)).transpose()?)
+             AND intent_type='normal_booking' LIMIT 2",
+            params![account, order_no],
+        )?;
+        if intents.len() > 1 {
+            return Err(StorageError::Conflict(
+                "同一铁路订单关联多条下单记录，请人工核对",
+            ));
+        }
+        Ok(intents.pop())
     }
 
     pub(crate) fn payment_status(&self, account: &str, order_no: &str) -> Result<Option<String>> {

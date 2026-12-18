@@ -1,7 +1,7 @@
 use core_model::{AutoPaySettings, PayOrderTarget, PostPayCheckOutcome, TaskRecord, TaskState};
 use tokio::sync::OwnedMutexGuard;
 
-use super::{BookingEngine, required_task};
+use super::{BookingEngine, required_task, routes};
 use crate::{
     PayAuthorizationContext, PayAuthorizationGuard, Result, StorageError, payment::minor_units,
 };
@@ -82,10 +82,13 @@ impl BookingEngine {
             .query_unpaid_orders()
             .await
             .map_err(|_| "无法获取铁路未支付订单，请确认登录态")?;
-        let unpaid = orders
+        let mut matching = orders
             .iter()
-            .find(|order| order.order_no == target.order_no)
-            .ok_or("铁路未支付订单列表中没有此订单")?;
+            .filter(|order| order.order_no == target.order_no);
+        let unpaid = matching.next().ok_or("铁路未支付订单列表中没有此订单")?;
+        if matching.next().is_some() {
+            return Err("铁路未支付订单号重复，无法确认乘车区间".into());
+        }
         let settings = {
             let current = self.session.lock().expect("engine session lock");
             if current.revision != session.revision || current.require_account(&account).is_err() {
@@ -101,6 +104,41 @@ impl BookingEngine {
             let owned = storage
                 .confirmed_normal_order(&account, &target.order_no)
                 .map_err(|error| error.to_string())?;
+            if let Some(intent) = &owned {
+                let task =
+                    required_task(&storage, &intent.task_id).map_err(|error| error.to_string())?;
+                if task.state == TaskState::Completed
+                    && task.last_order_no.as_deref() == Some(&target.order_no)
+                {
+                    return Err("此订单已核对完成".into());
+                }
+                if task.state != TaskState::LockedPendingPay
+                    || task.last_order_no.as_deref() != Some(&target.order_no)
+                    || !routes::intent_allowed(&task.config, intent)
+                    || !routes::normal_matches(
+                        &task.config,
+                        intent,
+                        unpaid,
+                        &storage.load_stations().map_err(|error| error.to_string())?,
+                    )
+                {
+                    return Err(
+                        "铁路未支付订单与任务或下单记录的行程、席别或乘车人不一致，已阻止支付"
+                            .into(),
+                    );
+                }
+            } else if automatic
+                || storage
+                    .list_tasks()
+                    .map_err(|error| error.to_string())?
+                    .iter()
+                    .any(|task| {
+                        task.config.account_id == account
+                            && task.last_order_no.as_deref() == Some(&target.order_no)
+                    })
+            {
+                return Err("缺少本机任务的下单记录，无法核对乘车区间".into());
+            }
             target.task_id = owned.as_ref().map(|intent| intent.task_id.clone());
             target.seat_type = owned.as_ref().map(|intent| intent.seat_type);
             target.seat_label.clone_from(&unpaid.seat_type_name);
@@ -135,15 +173,6 @@ impl BookingEngine {
                 && target.seat_label.is_empty()
             {
                 return Err("铁路订单未提供席别，无法执行「无座不支付」校验".into());
-            }
-            if let Some(intent) = owned
-                && let Some(task) = storage
-                    .get_task(&intent.task_id)
-                    .map_err(|error| error.to_string())?
-                && task.state == TaskState::Completed
-                && task.last_order_no.as_deref() == Some(&target.order_no)
-            {
-                return Err("此订单已核对完成".into());
             }
             let amount = target
                 .amount_yuan
@@ -224,6 +253,11 @@ impl BookingEngine {
             let intent = storage
                 .confirmed_normal_order(&account, order_no)
                 .map_err(|error| error.to_string())?;
+            let history = history.filter(|orders| {
+                !intent
+                    .as_ref()
+                    .is_some_and(|intent| orders.seat_conflicts(order_no, intent.seat_type))
+            });
             if still_unpaid {
                 ("still_unpaid", "订单仍在铁路未支付列表中", None)
             } else if history
@@ -301,11 +335,17 @@ impl BookingEngine {
                 "该订单仍在 12306 未支付列表中，请先在 12306 取消后再关闭",
             ));
         }
-        let positively_paid = session
-            .client
-            .query_completed_order_lookup()
-            .await
-            .is_ok_and(|orders| orders.paid.iter().any(|number| number == order_no));
+        let history = session.client.query_completed_order_lookup().await;
+        if history
+            .as_ref()
+            .is_ok_and(|orders| orders.seat_conflicts(order_no, intent.seat_type))
+        {
+            return Err(StorageError::Conflict(
+                "铁路历史订单席别与下单记录不符，请人工核对",
+            ));
+        }
+        let positively_paid =
+            history.is_ok_and(|orders| orders.paid.iter().any(|number| number == order_no));
         let (already_paid, task) = {
             let current = self.session.lock().expect("engine session lock");
             if current.revision != session.revision || current.require_account(&account).is_err() {
