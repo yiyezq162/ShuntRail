@@ -2,7 +2,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering::SeqCst},
     },
     time::Duration,
@@ -32,6 +32,9 @@ pub struct Mock {
     pub confirm_mode: AtomicUsize,
     pub wait_mode: AtomicUsize,
     pub unpaid_mode: AtomicUsize,
+    pub unpaid_checks: AtomicUsize,
+    pub unpaid_tickets: Mutex<Vec<serde_json::Value>>,
+    pub history_tickets: Mutex<Vec<serde_json::Value>>,
     pub completed_mode: AtomicUsize,
     pub completed_checks: AtomicUsize,
     pub no_seat_only: bool,
@@ -346,6 +349,14 @@ async fn unpaid(
     Form(form): Form<HashMap<String, String>>,
 ) -> Response {
     assert_eq!(form["_json_att"], "");
+    mock.unpaid_checks.fetch_add(1, SeqCst);
+    let tickets = mock.unpaid_tickets.lock().unwrap();
+    if !tickets.is_empty() {
+        return Json(json!({"status":true,"data":{"orderDBList":[{
+            "sequence_no":"E-RECOVERED","ticket_price_all":55300,"tickets":*tickets
+        }]}}))
+        .into_response();
+    }
     match mock.unpaid_mode.load(SeqCst) {
         1 => Json(json!({"status":true,"httpstatus":200,"data":{"orderDBList":[{
             "sequence_no":"E-RECOVERED","ticket_price_all":55300.0,"tickets":[{
@@ -366,7 +377,7 @@ async fn unpaid(
     }
 }
 
-fn order_ticket(passenger: &str, status: &str, origin: &str) -> serde_json::Value {
+pub fn order_ticket(passenger: &str, status: &str, origin: &str) -> serde_json::Value {
     json!({
         "stationTrainDTO":{"station_train_code":"G1","from_station_name":origin,"to_station_name":"上海虹桥"},
         "passengerDTO":{"passenger_name":passenger},
@@ -389,6 +400,13 @@ async fn completed(
         assert_eq!(form[field], value);
     }
     mock.completed_checks.fetch_add(1, SeqCst);
+    let tickets = mock.history_tickets.lock().unwrap();
+    if !tickets.is_empty() {
+        return Json(json!({"status":true,"data":{"OrderDTODataList":[{
+            "sequence_no":"E-RECOVERED","tickets":*tickets
+        }]}}))
+        .into_response();
+    }
     let status = match mock.completed_mode.load(SeqCst) {
         1 => "已支付",
         2 => "已取消",

@@ -1,6 +1,7 @@
 mod cdn;
 mod keepalive;
 mod payment;
+mod routes;
 mod strategies;
 pub use payment::AuthorizedPayment;
 mod waitlist;
@@ -848,10 +849,31 @@ impl BookingEngine {
         task: &TaskRecord,
         cancel: &CancellationToken,
         session: &Session,
-        train: &TrainTicket,
-        seat: SeatType,
-        passenger_count: usize,
+        candidate: strategies::NormalCandidate,
     ) -> Result<NormalAttempt> {
+        let strategies::NormalCandidate {
+            mut train,
+            seat,
+            passenger_count,
+            extension_base,
+        } = candidate;
+        let Some((from, to)) = routes::booking_names(
+            &task.config,
+            &train.train_code,
+            &train.query_date,
+            &train.from_station_code,
+            &train.to_station_code,
+            extension_base.as_ref(),
+        ) else {
+            return Ok(NormalAttempt::Rejected);
+        };
+        if train.from_station_name == train.from_station_code {
+            train.from_station_name = from.to_owned();
+        }
+        if train.to_station_name == train.to_station_code {
+            train.to_station_name = to.to_owned();
+        }
+        let train = &train;
         let account = &task.config.account_id;
         let Some(_guards) = self.lock_submission(task, cancel).await else {
             return Ok(NormalAttempt::Stop);
@@ -932,6 +954,7 @@ impl BookingEngine {
             from_station_name: Some(train.from_station_name.clone()),
             to_station_name: Some(train.to_station_name.clone()),
             seat_type: seat,
+            verified_extension_base: extension_base,
             waitlist_candidates: Vec::new(),
             passenger_names: selected
                 .iter()
@@ -1288,106 +1311,37 @@ impl BookingEngine {
                         .flat_map(|history| history.paid.iter().map(|order| (order, true))),
                 )
                 .collect();
-            let key_matches = |intent: &OrderIntent, order_no: &str| {
-                intent
-                    .order_no
-                    .as_deref()
-                    .is_none_or(|number| number == order_no)
-            };
-            let station_matches = |intent: &OrderIntent, code: &str, name: &str| {
-                let task = tasks.iter().find(|task| task.id == intent.task_id);
-                code == name
-                    || stations
-                        .iter()
-                        .any(|station| station.telecode == code && station.name == name)
-                    || (code == intent.from_station
-                        && intent.from_station_name.as_deref() == Some(name))
-                    || (code == intent.to_station
-                        && intent.to_station_name.as_deref() == Some(name))
-                    || task.is_some_and(|task| {
-                        let config = &task.config;
-                        (config.from_station == code && config.from_station_name == name)
-                            || (config.to_station == code && config.to_station_name == name)
-                            || config.multi_station.extensions.iter().any(|extension| {
-                                (extension.from_station == code
-                                    && extension.from_station_name == name)
-                                    || (extension.to_station == code
-                                        && extension.to_station_name == name)
-                            })
-                    })
-            };
-            let normal_matches = |intent: &OrderIntent, order: &UnpaidOrder| {
-                key_matches(intent, &order.order_no)
-                    && same_service(
-                        &intent.train_code,
-                        &intent.train_date,
-                        &order.train_code,
-                        &order.train_date,
-                    )
-                    && order.from_station_code.as_deref().map_or_else(
-                        || station_matches(intent, &intent.from_station, &order.from_station_name),
-                        |code| code == intent.from_station,
-                    )
-                    && order.to_station_code.as_deref().map_or_else(
-                        || station_matches(intent, &intent.to_station, &order.to_station_name),
-                        |code| code == intent.to_station,
-                    )
-                    && same_passengers(&intent.passenger_names, &order.passenger_names)
-            };
-            let waitlist_matches =
-                |intent: &OrderIntent, order: &core_model::UnpaidWaitlistOrder, exact: bool| {
-                    if !key_matches(intent, &order.reserve_no) || order.routes.is_empty() {
-                        return false;
-                    }
-                    let route_matches = |route: &core_model::WaitlistOrderRoute| {
-                        let matches =
-                            |train: &str, date: &str, from: &str, to: &str| {
-                                same_service(train, date, &route.train_code, &route.train_date)
-                                    && (!exact
-                                        || (route.from_station.as_deref().is_some_and(|name| {
-                                            station_matches(intent, from, name)
-                                        }) && route
-                                            .to_station
-                                            .as_deref()
-                                            .is_some_and(|name| station_matches(intent, to, name))))
-                            };
-                        if intent.waitlist_candidates.is_empty() {
-                            matches(
-                                &intent.train_code,
-                                &intent.train_date,
-                                &intent.from_station,
-                                &intent.to_station,
-                            )
-                        } else {
-                            intent.waitlist_candidates.iter().any(|choice| {
-                                matches(
-                                    &choice.train_code,
-                                    &choice.train_date,
-                                    choice
-                                        .from_station
-                                        .as_deref()
-                                        .unwrap_or(&intent.from_station),
-                                    choice.to_station.as_deref().unwrap_or(&intent.to_station),
-                                )
-                            })
-                        }
-                    };
-                    if exact {
-                        order.routes.iter().all(route_matches)
-                            && same_passengers(&intent.passenger_names, &order.passenger_names)
-                    } else {
-                        order.routes.iter().any(route_matches)
-                    }
-                };
-            let matches: Vec<Vec<usize>> = intents
+            let mut numbers = HashSet::new();
+            if normal
+                .iter()
+                .any(|(order, _)| !numbers.insert(&order.order_no))
+            {
+                return Err("铁路订单号重复，无法唯一核对行程".into());
+            }
+            let configs: Vec<_> = intents
                 .iter()
                 .map(|intent| {
+                    tasks
+                        .iter()
+                        .find(|task| task.id == intent.task_id)
+                        .map(|task| &task.config)
+                        .filter(|config| routes::intent_allowed(config, intent))
+                })
+                .collect();
+            let matches: Vec<Vec<usize>> = intents
+                .iter()
+                .zip(&configs)
+                .map(|(intent, config)| {
+                    let Some(config) = config else {
+                        return Vec::new();
+                    };
                     if intent.intent_type == WAITLIST_INTENT {
                         waiting
                             .iter()
                             .enumerate()
                             .filter_map(|(i, order)| {
-                                waitlist_matches(intent, order, true).then_some(i + normal.len())
+                                routes::waitlist_matches(config, intent, order, &stations, true)
+                                    .then_some(i + normal.len())
                             })
                             .collect()
                     } else {
@@ -1395,7 +1349,8 @@ impl BookingEngine {
                             .iter()
                             .enumerate()
                             .filter_map(|(i, (order, _))| {
-                                normal_matches(intent, order).then_some(i)
+                                routes::normal_matches(config, intent, order, &stations)
+                                    .then_some(i)
                             })
                             .collect()
                     }
@@ -1403,6 +1358,10 @@ impl BookingEngine {
                 .collect();
             let mut updates = Vec::new();
             for (index, (intent, candidates)) in intents.iter_mut().zip(&matches).enumerate() {
+                let Some(config) = configs[index] else {
+                    outcome.still_unknown += 1;
+                    continue;
+                };
                 let mut waitlist_state = None;
                 let mut paid = false;
                 match candidates.as_slice() {
@@ -1439,9 +1398,9 @@ impl BookingEngine {
                         );
                     }
                     [] if intent.intent_type == WAITLIST_INTENT
-                        && !waiting
-                            .iter()
-                            .any(|order| waitlist_matches(intent, order, false)) =>
+                        && !waiting.iter().any(|order| {
+                            routes::waitlist_matches(config, intent, order, &stations, false)
+                        }) =>
                     {
                         intent.status = OrderIntentStatus::ReconciledNoOrder;
                         intent.reason = Some("铁路候补订单列表中没有匹配订单".into());
@@ -1451,22 +1410,24 @@ impl BookingEngine {
                         && history.as_ref().is_some_and(|history| {
                             let age = now().saturating_sub(intent.created_at_ms);
                             let plausible_order = |order: &UnpaidOrder| {
-                                key_matches(intent, &order.order_no)
-                                    && same_service(
-                                        &intent.train_code,
-                                        &intent.train_date,
-                                        &order.train_code,
-                                        &order.train_date,
-                                    )
+                                intent.order_no.as_deref().map_or_else(
+                                    || {
+                                        same_service(
+                                            &intent.train_code,
+                                            &intent.train_date,
+                                            &order.train_code,
+                                            &order.train_date,
+                                        )
+                                    },
+                                    |number| number == order.order_no,
+                                )
                             };
                             !normal.iter().any(|(order, _)| plausible_order(order))
-                                && (history
-                                    .cancelled
-                                    .iter()
-                                    .any(|order| normal_matches(intent, order))
-                                    || (history.complete
-                                        && (120_000..29 * 86_400_000).contains(&age)
-                                        && !history.cancelled.iter().any(plausible_order)))
+                                && (history.cancelled.iter().any(|order| {
+                                    routes::normal_matches(config, intent, order, &stations)
+                                }) || (history.complete
+                                    && (120_000..29 * 86_400_000).contains(&age)
+                                    && !history.cancelled.iter().any(plausible_order)))
                         }) =>
                     {
                         intent.status = OrderIntentStatus::ReconciledNoOrder;
@@ -1772,12 +1733,6 @@ fn safe_passenger(passenger: &Passenger) -> bool {
 }
 
 fn validate_config(config: &TaskConfig, today: &str) -> Result<()> {
-    let telecode = |value: &str| {
-        value.len() == 3
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit())
-    };
     if config.name.trim().is_empty() || config.account_id.trim().is_empty() {
         return Err(StorageError::Conflict("任务名称和账号不能为空"));
     }
@@ -1790,13 +1745,8 @@ fn validate_config(config: &TaskConfig, today: &str) -> Result<()> {
             _ => StorageError::Conflict("请选择有效的乘车日期"),
         })?;
     }
-    strategies::validate_strategy(config, telecode)?;
-    if !telecode(&config.from_station)
-        || !telecode(&config.to_station)
-        || config.from_station == config.to_station
-    {
-        return Err(StorageError::Conflict("请选择两个不同的有效车站"));
-    }
+    routes::validate(config)?;
+    strategies::validate_strategy(config)?;
     let passenger_ids: HashSet<_> = config
         .passengers
         .iter()

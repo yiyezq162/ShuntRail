@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI64, Ordering::SeqCst},
+        atomic::{AtomicI64, AtomicUsize, Ordering::SeqCst},
     },
     time::Duration,
 };
@@ -29,6 +29,7 @@ struct Rig {
     client: Client12306,
     url: String,
     server: tokio::task::JoinHandle<()>,
+    locked_events: Arc<AtomicUsize>,
 }
 
 impl Drop for Rig {
@@ -52,10 +53,12 @@ impl Rig {
             client,
             url,
             server,
+            locked_events: Arc::default(),
         }
     }
 
     fn engine(&self) -> Arc<BookingEngine> {
+        let locks = self.locked_events.clone();
         Arc::new(BookingEngine::new(
             Arc::new(Mutex::new(Storage::open(&self.path).unwrap())),
             self.client.clone(),
@@ -66,7 +69,14 @@ impl Rig {
                 clock_samples: 3,
                 keepalive_interval: Duration::from_secs(240),
             },
-            |_| {},
+            move |update| {
+                if matches!(
+                    update.event,
+                    Some(core_model::EngineEvent::OrderLocked { .. })
+                ) {
+                    locks.fetch_add(1, SeqCst);
+                }
+            },
         ))
     }
 
@@ -104,6 +114,7 @@ fn config(name: &str, passengers: Vec<Passenger>) -> TaskConfig {
         to_station: "AOH".to_owned(),
         to_station_name: "上海虹桥".to_owned(),
         train_codes: vec!["G1".to_owned()],
+        train_routes: vec![],
         departure_time_start: None,
         departure_time_end: None,
         train_types: Vec::new(),
@@ -238,6 +249,16 @@ async fn confirm_timeout_blocks_writes_across_restart_and_matches_unpaid_order()
             waiting.last_waitlist_no = Some("W-FIXTURE".into());
             db.save_task(&waiting).unwrap();
         }
+        let original = engine.get_task(&task.id).unwrap().unwrap();
+        let mut legacy = original.clone();
+        legacy.config.from_station = "BJP".into();
+        legacy.config.from_station_name = "北京".into();
+        let db = Storage::open(&rig.path).unwrap();
+        db.save_task(&legacy).unwrap();
+        let blocked = engine.reconcile_unknown_orders("default").await.unwrap();
+        assert_eq!((blocked.still_unknown, blocked.cleared_intents), (1, 0));
+        assert!(blocked.resolved_orders.is_empty());
+        db.save_task(&original).unwrap();
         let report = engine.reconcile_unknown_orders("default").await.unwrap();
         assert_eq!(report.resolved_orders[0].order_no, "E-RECOVERED");
         assert_eq!(report.still_unknown, 0);
@@ -292,6 +313,7 @@ async fn cold_start_protects_incomplete_confirm_and_empty_reconciliation_release
                 from_station_name: None,
                 to_station_name: None,
                 seat_type: SeatType::SecondClass,
+                verified_extension_base: None,
                 waitlist_candidates: Vec::new(),
                 passenger_names: vec!["示例乘车人".into()],
                 reason: None,
@@ -318,10 +340,7 @@ async fn cold_start_protects_incomplete_confirm_and_empty_reconciliation_release
     }
 }
 
-#[tokio::test]
-async fn fresh_reconciliation_needs_explicit_lists_and_full_paid_match() {
-    let rig = Rig::new(Mock::default()).await;
-    let engine = rig.engine();
+async fn seed_unknown_order(rig: &Rig, engine: &BookingEngine, names: &[&str]) -> TaskRecord {
     let task = engine
         .create_task(rig.config("核对全体乘车人").await)
         .unwrap();
@@ -341,14 +360,23 @@ async fn fresh_reconciliation_needs_explicit_lists_and_full_paid_match() {
         from_station_name: None,
         to_station_name: None,
         seat_type: SeatType::SecondClass,
+        verified_extension_base: None,
         waitlist_candidates: Vec::new(),
-        passenger_names: vec!["示例乘车人".into(), "第二位".into()],
+        passenger_names: names.iter().map(|name| (*name).into()).collect(),
         reason: None,
         created_at_ms: submitted_at,
         updated_at_ms: submitted_at,
     })
     .unwrap();
     engine.recover_on_startup().unwrap();
+    task
+}
+
+#[tokio::test]
+async fn fresh_reconciliation_needs_explicit_lists_and_full_paid_match() {
+    let rig = Rig::new(Mock::default()).await;
+    let engine = rig.engine();
+    let task = seed_unknown_order(&rig, &engine, &["示例乘车人", "第二位"]).await;
     let fresh = engine.reconcile_unknown_orders("default").await.unwrap();
     assert_eq!((fresh.cleared_intents, fresh.still_unknown), (0, 1));
     rig.mock.completed_mode.store(4, SeqCst);
@@ -804,6 +832,7 @@ async fn locked_payment_task(rig: &Rig, engine: &BookingEngine) -> TaskRecord {
         from_station_name: None,
         to_station_name: None,
         seat_type: SeatType::SecondClass,
+        verified_extension_base: None,
         waitlist_candidates: Vec::new(),
         passenger_names: vec!["示例乘车人".into()],
         reason: None,
@@ -1015,6 +1044,19 @@ async fn explicit_payment_uses_railway_amount_and_reservation_survives_restart()
             .await
             .is_err()
     );
+    let mut standing = mock::order_ticket("第二位", "待支付", "北京南");
+    standing["seat_no"] = serde_json::json!("无席");
+    *rig.mock.unpaid_tickets.lock().unwrap() = vec![
+        mock::order_ticket("示例乘车人", "待支付", "北京南"),
+        standing,
+    ];
+    assert!(
+        engine
+            .authorize_payment(target.clone(), true, false)
+            .await
+            .is_err()
+    );
+    rig.mock.unpaid_tickets.lock().unwrap().clear();
     let payment = engine
         .authorize_payment(target.clone(), true, false)
         .await
@@ -1503,4 +1545,139 @@ async fn cdn_scores_and_enabled_flag_restore_without_warming_on_database_open() 
     assert_eq!(saved[0].circuit_until_ms, None);
     assert_eq!(saved[0].cooldown_level, 0);
     assert_eq!(rig.mock.queries.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn seat_evidence_required_for_recovery_and_automatic_payment() {
+    use core_model::{AutoPaySettings, PayOrderTarget};
+    for seats in [
+        vec!["一等座"],
+        vec!["二等座", "一等座"],
+        vec!["一等座", "二等座"],
+        vec!["二等座", ""],
+        vec!["", "二等座"],
+        vec![""],
+    ] {
+        let rig = Rig::new(Mock::default()).await;
+        let engine = rig.engine();
+        let names = &["示例乘车人", "第二位"][..seats.len()];
+        let task = seed_unknown_order(&rig, &engine, names).await;
+        engine
+            .save_auto_pay_settings(&AutoPaySettings {
+                enabled: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let valid: Vec<_> = names
+            .iter()
+            .map(|name| mock::order_ticket(name, "待支付", "北京南"))
+            .collect();
+        let mut invalid = valid.clone();
+        for (ticket, seat) in invalid.iter_mut().zip(seats) {
+            if seat.is_empty() {
+                ticket.as_object_mut().unwrap().remove("seat_type_name");
+            } else {
+                ticket["seat_type_name"] = serde_json::json!(seat);
+            }
+        }
+        *rig.mock.unpaid_tickets.lock().unwrap() = invalid.clone();
+        let result = engine.reconcile_unknown_orders("default").await.unwrap();
+        assert_eq!((result.still_unknown, result.cleared_intents), (1, 0));
+        assert!(result.resolved_orders.is_empty());
+        assert_eq!(rig.locked_events.load(SeqCst), 0);
+        assert_eq!(
+            engine.get_task(&task.id).unwrap().unwrap().state,
+            TaskState::UnknownResult
+        );
+        assert_eq!(
+            stored_intents(&rig.path)[0].status,
+            OrderIntentStatus::UnknownResult
+        );
+        *rig.mock.unpaid_tickets.lock().unwrap() = valid.clone();
+        assert_eq!(
+            engine
+                .reconcile_unknown_orders("default")
+                .await
+                .unwrap()
+                .resolved_orders
+                .len(),
+            1
+        );
+        assert_eq!(rig.locked_events.load(SeqCst), 1);
+        let target = PayOrderTarget {
+            order_no: "E-RECOVERED".into(),
+            account_id: "default".into(),
+            task_id: Some(task.id),
+            seat_type: Some(SeatType::SecondClass),
+            seat_label: "二等座".into(),
+            amount_yuan: None,
+            explicit_user_selected: false,
+        };
+        *rig.mock.unpaid_tickets.lock().unwrap() = invalid;
+        assert!(
+            engine
+                .authorize_payment(target.clone(), true, true)
+                .await
+                .is_err()
+        );
+        *rig.mock.unpaid_tickets.lock().unwrap() = valid;
+        engine.authorize_payment(target, true, true).await.unwrap();
+        assert_eq!(rig.mock.unpaid_checks.load(SeqCst), 4);
+        assert_eq!(rig.mock.completed_checks.load(SeqCst), 2);
+        assert_eq!(rig.mock.submits.load(SeqCst), 0);
+        assert_eq!(rig.mock.confirms.load(SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn seat_evidence_conflicts_cannot_clear_as_paid_or_cancelled() {
+    for status in ["已支付", "已取消"] {
+        let rig = Rig::new(Mock::default()).await;
+        let engine = rig.engine();
+        let mut ticket = mock::order_ticket("示例乘车人", status, "北京南");
+        ticket["seat_type_name"] = serde_json::json!("一等座");
+        *rig.mock.history_tickets.lock().unwrap() = vec![ticket.clone()];
+        let task = seed_unknown_order(&rig, &engine, &["示例乘车人"]).await;
+        let result = engine.reconcile_unknown_orders("default").await.unwrap();
+        assert_eq!((result.still_unknown, result.cleared_intents), (1, 0));
+        assert_eq!(
+            engine.get_task(&task.id).unwrap().unwrap().state,
+            TaskState::UnknownResult
+        );
+        ticket.as_object_mut().unwrap().remove("seat_type_name");
+        *rig.mock.history_tickets.lock().unwrap() = vec![ticket];
+        assert_eq!(
+            engine
+                .reconcile_unknown_orders("default")
+                .await
+                .unwrap()
+                .still_unknown,
+            1
+        );
+        assert_eq!(rig.locked_events.load(SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn seat_evidence_conflicts_keep_known_order_locked() {
+    let rig = Rig::new(Mock::default()).await;
+    let engine = rig.engine();
+    let task = locked_payment_task(&rig, &engine).await;
+    for status in ["已支付", "已取消"] {
+        let mut ticket = mock::order_ticket("示例乘车人", status, "北京南");
+        ticket["seat_type_name"] = serde_json::json!("一等座");
+        *rig.mock.history_tickets.lock().unwrap() = vec![ticket];
+        let result = engine.verify_post_pay_order("E-RECOVERED").await.unwrap();
+        assert_eq!(result.status, "absent_from_unpaid_needs_verify");
+        assert!(
+            engine
+                .dismiss_cancelled_order(&task.id, "E-RECOVERED")
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            engine.get_task(&task.id).unwrap().unwrap().state,
+            TaskState::LockedPendingPay
+        );
+    }
 }

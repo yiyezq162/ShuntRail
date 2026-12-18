@@ -14,10 +14,11 @@ use axum::{Json, Router, extract::State, http::StatusCode, routing::post};
 use core_12306::Client12306;
 use core_engine::{BookingEngine, EngineOptions, Storage};
 use core_model::{
-    BarkConfig, MultiStationStrategy, NormalWaitlistCoordination, NotifyEvent, NotifyEventKind,
-    NotifyPriority, NotifySettings, OrderIntentStatus, PartialSubmitPolicy, PurposeCode, SeatType,
-    SmtpConfig, StationExtensionCandidate, TaskConfig, TaskRecord, TaskState, TicketQueryParams,
-    WaitlistConfig, WaitlistState, WeChatPushConfig, WeChatPushProvider, WebhookConfig,
+    AutoPaySettings, BarkConfig, MultiStationStrategy, NormalWaitlistCoordination, NotifyEvent,
+    NotifyEventKind, NotifyPriority, NotifySettings, OrderIntentStatus, PartialSubmitPolicy,
+    PayOrderTarget, PurposeCode, SeatType, SmtpConfig, StationExtensionCandidate, TaskConfig,
+    TaskRecord, TaskState, TicketQueryParams, TrainRoute, WaitlistConfig, WaitlistState,
+    WeChatPushConfig, WeChatPushProvider, WebhookConfig,
 };
 use core_notify::NotifyDispatcher;
 use rail::{RailMock, Route};
@@ -102,6 +103,7 @@ impl Rig {
             to_station: "AOH".into(),
             to_station_name: "上海虹桥".into(),
             train_codes: vec!["G1".into()],
+            train_routes: vec![],
             departure_time_start: None,
             departure_time_end: None,
             train_types: Vec::new(),
@@ -205,6 +207,17 @@ async fn waitlist_prepay_cap_happy_path_and_timeout_recovery() {
             assert!(engine.start_task(&sibling.id).await.is_err());
             rig.mock.malformed_unpaid.store(false, SeqCst);
             rig.mock.waitlist_recovery.store(true, SeqCst);
+            let db = Storage::open(&rig.path).unwrap();
+            let mut mismatched = unknown.clone();
+            mismatched
+                .config
+                .train_routes
+                .push(selected_route("BJP", "AOH"));
+            db.save_task(&mismatched).unwrap();
+            let blocked = engine.reconcile_unknown_orders("default").await.unwrap();
+            assert_eq!((blocked.still_unknown, blocked.cleared_intents), (1, 0));
+            assert!(blocked.resolved_waitlist_orders.is_empty());
+            db.save_task(&unknown).unwrap();
             let resolved = engine.reconcile_unknown_orders("default").await.unwrap();
             assert_eq!(
                 resolved.resolved_waitlist_orders[0].reserve_no,
@@ -410,7 +423,19 @@ async fn buy_long_ride_short_skips_over_cap_and_preserves_boarding_date() {
         *rig.mock.submits.lock().unwrap(),
         [("BJP".into(), "AOH".into(), TRAVEL.into())]
     );
-    assert_eq!(engine.list_order_intents(10).unwrap()[0].train_date, TRAVEL);
+    let intent = &engine.list_order_intents(10).unwrap()[0];
+    assert_eq!(intent.train_date, TRAVEL);
+    assert_eq!(
+        intent.verified_extension_base.as_ref().unwrap().train_date,
+        LATER
+    );
+    *rig.mock.unpaid.lock().unwrap() = vec![unpaid_order("BJP", "AOH")];
+    let reopened = rig.engine(None);
+    reopened
+        .authorize_payment(payment_target(), true, false)
+        .await
+        .unwrap();
+    assert_eq!(rig.mock.unpaid_queries.load(SeqCst), 1);
     let result = engine
         .query_tickets(&TicketQueryParams {
             train_date: TRAVEL.into(),
@@ -653,4 +678,297 @@ async fn six_notification_channels_isolate_failures_and_never_block_booking() {
     assert!(started.elapsed() < Duration::from_millis(1500));
     slow_mail.abort();
     web.abort();
+}
+
+#[tokio::test]
+async fn wrong_station_only_never_submits() {
+    let mut counts = vec![];
+    for waiting in [false, true] {
+        for pair in [("BJP", "AOH"), ("VNP", "SHH")] {
+            let rig = Rig::new(vec![route("VNP", TRAVEL, u32::from(!waiting), waiting)]).await;
+            *rig.mock.station_pairs.lock().unwrap() = vec![pair];
+            let engine = rig.engine(None);
+            let mut config = rig.config(TRAVEL, 1).await;
+            config.waitlist.enabled = waiting;
+            config.waitlist.coordination = NormalWaitlistCoordination::WaitlistOnly;
+            let task = engine.create_task(config).unwrap();
+            engine.start_task(&task.id).await.unwrap();
+            until(|| {
+                rig.mock.queries.lock().unwrap().len() >= 2
+                    || matches!(
+                        engine.get_task(&task.id).unwrap().unwrap().state,
+                        TaskState::LockedPendingPay | TaskState::WaitlistActive
+                    )
+            })
+            .await;
+            counts.push((
+                rig.mock.submits.lock().unwrap().len(),
+                rig.mock.waitlist_submits.load(SeqCst),
+                rig.mock.waitlist_confirms.load(SeqCst),
+                engine.list_order_intents(10).unwrap().len(),
+            ));
+            if rig.mock.queries.lock().unwrap().len() >= 2 {
+                assert_eq!(rig.mock.normal_confirms.load(SeqCst), 0);
+                engine.stop_task(&task.id).unwrap();
+            }
+        }
+    }
+    assert_eq!(counts, [(0, 0, 0, 0); 4]);
+}
+
+fn selected_route(from: &str, to: &str) -> TrainRoute {
+    TrainRoute {
+        train_code: "g1".into(),
+        from_station: from.into(),
+        from_station_name: if from == "VNP" { "北京南" } else { "北京" }.into(),
+        to_station: to.into(),
+        to_station_name: if to == "AOH" {
+            "上海虹桥"
+        } else {
+            "上海"
+        }
+        .into(),
+    }
+}
+
+#[tokio::test]
+async fn mixed_same_code_rows_in_either_order_use_only_the_selected_pair() {
+    for waiting in [false, true] {
+        for ((from, to), other) in [
+            (("BJP", "AOH"), ("VNP", "AOH")),
+            (("VNP", "AOH"), ("BJP", "AOH")),
+            (("VNP", "SHH"), ("VNP", "AOH")),
+            (("VNP", "AOH"), ("VNP", "SHH")),
+        ] {
+            for reverse in [false, true] {
+                let rig = Rig::new(vec![route("VNP", LATER, u32::from(!waiting), waiting)]).await;
+                let mut pairs = vec![other, (from, to)];
+                *rig.mock.selected_pair.lock().unwrap() = Some((from, to));
+                if reverse {
+                    pairs.reverse();
+                }
+                *rig.mock.station_pairs.lock().unwrap() = pairs;
+                let engine = rig.engine(None);
+                let mut config = rig.config(TRAVEL, 1).await;
+                config.train_dates.push(LATER.into());
+                config.train_routes = vec![selected_route(from, to)];
+                config.fallback_to_time_window = true;
+                config.waitlist.enabled = waiting;
+                config.waitlist.coordination = NormalWaitlistCoordination::WaitlistOnly;
+                let task = engine.create_task(config).unwrap();
+                engine.start_task(&task.id).await.unwrap();
+                state(
+                    &engine,
+                    &task.id,
+                    if waiting {
+                        TaskState::WaitlistActive
+                    } else {
+                        TaskState::LockedPendingPay
+                    },
+                )
+                .await;
+                let intents = engine.list_order_intents(10).unwrap();
+                assert_eq!(intents.len(), 1);
+                let intent = &intents[0];
+                assert_eq!(
+                    (
+                        &*intent.from_station,
+                        &*intent.to_station,
+                        &*intent.train_date
+                    ),
+                    (from, to, LATER)
+                );
+                assert_eq!(rig.mock.waitlist_submits.load(SeqCst), usize::from(waiting));
+                assert_eq!(
+                    rig.mock.waitlist_confirms.load(SeqCst),
+                    usize::from(waiting)
+                );
+                assert_eq!(rig.mock.normal_confirms.load(SeqCst), usize::from(!waiting));
+                if waiting {
+                    assert_eq!(intent.waitlist_candidates.len(), 1);
+                    assert!(rig.mock.submits.lock().unwrap().is_empty());
+                } else {
+                    assert_eq!(
+                        *rig.mock.submits.lock().unwrap(),
+                        [(from.into(), to.into(), LATER.into())]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn wrong_pair_is_not_a_fallback_or_extension_base() {
+    for selected in [false, true] {
+        let rig = Rig::new(vec![route("VNP", LATER, 1, false)]).await;
+        *rig.mock.station_pairs.lock().unwrap() = vec![("BJP", "AOH")];
+        let engine = rig.engine(None);
+        let mut config = rig.config(LATER, 1).await;
+        if selected {
+            config.train_routes = vec![selected_route("VNP", "AOH")];
+        } else {
+            config.train_codes = vec!["G2".into()];
+        }
+        config.fallback_to_time_window = true;
+        config.multi_station.enabled = true;
+        config
+            .multi_station
+            .extensions
+            .push(StationExtensionCandidate {
+                from_station: "NJH".into(),
+                from_station_name: "南京".into(),
+                to_station: "AOH".into(),
+                to_station_name: "上海虹桥".into(),
+                extra_cost_yuan: None,
+                boarding_date_offset_days: 0,
+            });
+        let task = engine.create_task(config).unwrap();
+        engine.start_task(&task.id).await.unwrap();
+        until(|| rig.mock.queries.lock().unwrap().len() >= 2).await;
+        engine.stop_task(&task.id).unwrap();
+        assert_eq!(rig.mock.stop_queries.load(SeqCst), 0);
+        assert!(rig.mock.submits.lock().unwrap().is_empty());
+        assert!(engine.list_order_intents(10).unwrap().is_empty());
+    }
+}
+
+fn unpaid_order(from: &str, to: &str) -> Value {
+    json!({
+        "sequence_no":"E-PHASE3","ticket_price_all":12300.0,"tickets":[{
+            "stationTrainDTO":{"station_train_code":"G1","from_station_telecode":from,"to_station_telecode":to},
+            "passengerDTO":{"passenger_name":"第一优先"},
+            "train_date":TRAVEL,"seat_type_name":"二等座"
+        }]
+    })
+}
+
+fn payment_target() -> PayOrderTarget {
+    PayOrderTarget {
+        order_no: "E-PHASE3".into(),
+        account_id: "default".into(),
+        task_id: None,
+        seat_type: None,
+        seat_label: String::new(),
+        amount_yuan: None,
+        explicit_user_selected: true,
+    }
+}
+
+#[tokio::test]
+async fn payment_rechecks_actual_trip_and_rejects_unverified_legacy_extension() {
+    let rig = Rig::new(vec![route("VNP", TRAVEL, 1, false)]).await;
+    let engine = rig.engine(None);
+    let config = rig.config(TRAVEL, 1).await;
+    let task = engine.create_task(config).unwrap();
+    engine.start_task(&task.id).await.unwrap();
+    let mut locked = state(&engine, &task.id, TaskState::LockedPendingPay).await;
+    engine
+        .save_auto_pay_settings(&AutoPaySettings {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let valid = unpaid_order("VNP", "AOH");
+    let mut wrong_date = valid.clone();
+    wrong_date["tickets"][0]["train_date"] = json!(LATER);
+    let mut wrong_code = valid.clone();
+    wrong_code["tickets"][0]["stationTrainDTO"]["station_train_code"] = json!("G2");
+    let mut wrong_name = valid.clone();
+    wrong_name["tickets"][0]["stationTrainDTO"]["from_station_name"] = json!("北京");
+    let mut wrong_person = valid.clone();
+    wrong_person["tickets"][0]["passengerDTO"]["passenger_name"] = json!("第二优先");
+    for invalid in [
+        vec![unpaid_order("BJP", "AOH")],
+        vec![unpaid_order("VNP", "SHH")],
+        vec![unpaid_order("", "AOH")],
+        vec![wrong_code],
+        vec![wrong_date],
+        vec![wrong_name],
+        vec![wrong_person],
+        vec![valid.clone(), unpaid_order("BJP", "AOH")],
+    ] {
+        *rig.mock.unpaid.lock().unwrap() = invalid;
+        assert!(
+            engine
+                .authorize_payment(payment_target(), true, true)
+                .await
+                .is_err()
+        );
+    }
+    *rig.mock.unpaid.lock().unwrap() = vec![valid];
+    engine
+        .authorize_payment(payment_target(), true, true)
+        .await
+        .unwrap();
+    // Reproduce an older intent which matched the actual order, but not its task.
+    locked.config.from_station = "BJP".into();
+    locked.config.from_station_name = "北京".into();
+    locked.config.multi_station.enabled = true;
+    locked
+        .config
+        .multi_station
+        .extensions
+        .push(StationExtensionCandidate {
+            from_station: "VNP".into(),
+            from_station_name: "北京南".into(),
+            to_station: "AOH".into(),
+            to_station_name: "上海虹桥".into(),
+            extra_cost_yuan: None,
+            boarding_date_offset_days: 0,
+        });
+    Storage::open(&rig.path)
+        .unwrap()
+        .save_task(&locked)
+        .unwrap();
+    let reopened = rig.engine(None);
+    for automatic in [true, false] {
+        assert!(
+            reopened
+                .authorize_payment(payment_target(), true, automatic)
+                .await
+                .is_err()
+        );
+    }
+    let intent = reopened.list_order_intents(1).unwrap().remove(0);
+    Storage::open(&rig.path)
+        .unwrap()
+        .delete_order_intent(&intent.id)
+        .unwrap();
+    assert!(
+        reopened
+            .authorize_payment(payment_target(), true, false)
+            .await
+            .is_err()
+    );
+    assert_eq!(rig.mock.unpaid_queries.load(SeqCst), 12);
+}
+
+#[tokio::test]
+async fn routes_must_cover_exactly_the_selected_codes_without_duplicates() {
+    let rig = Rig::new(vec![]).await;
+    let engine = rig.engine(None);
+    let mut config = rig.config(TRAVEL, 1).await;
+    config.train_routes = vec![selected_route("BJP", "AOH"), selected_route("VNP", "SHH")];
+    let task = engine.create_task(config.clone()).unwrap();
+    let mut invalid = config.clone();
+    invalid.train_routes[1].from_station_name = "北京".into();
+    assert!(engine.update_task(&task.id, invalid).is_err());
+    for codes in [
+        vec![],
+        vec!["G2".into()],
+        vec!["G1".into(), "G2".into()],
+        vec!["G1".into(), "g1".into()],
+    ] {
+        let mut invalid = config.clone();
+        invalid.train_codes = codes;
+        assert!(engine.create_task(invalid).is_err());
+    }
+    for pair in [("BJP", "AOH"), ("BJP", "BJP"), ("bad", "AOH")] {
+        let mut invalid = config.clone();
+        invalid.train_routes.push(selected_route(pair.0, pair.1));
+        assert!(engine.create_task(invalid).is_err());
+    }
+    assert_eq!(engine.get_task(&task.id).unwrap().unwrap().config, config);
+    assert!(rig.mock.queries.lock().unwrap().is_empty());
 }

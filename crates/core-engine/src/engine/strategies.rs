@@ -21,11 +21,16 @@ impl TrainWatch {
         if !config.watch_new_trains {
             return Vec::new();
         }
+        let trains = trains.iter().filter(|train| {
+            train.from_station_code == config.from_station
+                && train.to_station_code == config.to_station
+                && (!routes::selected(config, &train.train_code)
+                    || routes::base_matches(config, train))
+        });
         let baseline = match self.baseline.entry(date.to_owned()) {
             Entry::Vacant(entry) => {
                 entry.insert(
                     trains
-                        .iter()
                         .map(|train| train.train_code.to_ascii_uppercase())
                         .collect(),
                 );
@@ -50,11 +55,21 @@ impl TrainWatch {
     }
 
     fn is_enrolled(&self, config: &TaskConfig, train: &TrainTicket) -> bool {
-        self.enrolled
-            .get(&train.query_date)
-            .is_some_and(|codes| codes.contains(&train.train_code.to_ascii_uppercase()))
+        train.from_station_code == config.from_station
+            && train.to_station_code == config.to_station
+            && self
+                .enrolled
+                .get(&train.query_date)
+                .is_some_and(|codes| codes.contains(&train.train_code.to_ascii_uppercase()))
             && matches_window_and_type(config, train)
     }
+}
+
+pub(super) struct NormalCandidate {
+    pub train: TrainTicket,
+    pub seat: SeatType,
+    pub passenger_count: usize,
+    pub extension_base: Option<core_model::VerifiedExtensionBase>,
 }
 
 struct VerifiedExtension<'a> {
@@ -338,7 +353,7 @@ impl BookingEngine {
             }
             if !waiting_only {
                 let preferred = |train: &TrainTicket| {
-                    preferred_train(config, train)
+                    routes::selected(config, &train.train_code)
                         || (!config.train_codes.is_empty()
                             && train_watch.is_enrolled(config, train))
                 };
@@ -350,14 +365,15 @@ impl BookingEngine {
                             .iter()
                             .filter(|train| matches_tier(config, train, tier, preferred(train))),
                     ) {
-                        let train = station_names(
-                            train,
-                            &config.from_station_name,
-                            &config.to_station_name,
-                        );
+                        let candidate = NormalCandidate {
+                            train: train.clone(),
+                            seat,
+                            passenger_count: count,
+                            extension_base: None,
+                        };
                         if tier || config.train_codes.is_empty() {
                             match self
-                                .attempt_normal(task, cancel, &session, &train, seat, count)
+                                .attempt_normal(task, cancel, &session, candidate)
                                 .await?
                             {
                                 NormalAttempt::Stop => return Ok(true),
@@ -365,7 +381,7 @@ impl BookingEngine {
                                 NormalAttempt::Rejected => {}
                             }
                         } else {
-                            time_window_candidates.push((train, seat, count));
+                            time_window_candidates.push(candidate);
                         }
                     }
                 }
@@ -373,11 +389,12 @@ impl BookingEngine {
             if config.multi_station.enabled && !waiting_only {
                 for extension in &config.multi_station.extensions {
                     for base in &primary.trains {
-                        if !preferred_train(config, base)
-                            && !((config.train_codes.is_empty()
-                                || config.fallback_to_time_window
-                                || train_watch.is_enrolled(config, base))
-                                && matches_window_and_type(config, base))
+                        if !routes::base_matches(config, base)
+                            || (!routes::selected(config, &base.train_code)
+                                && !((config.train_codes.is_empty()
+                                    || config.fallback_to_time_window
+                                    || train_watch.is_enrolled(config, base))
+                                    && matches_window_and_type(config, base)))
                         {
                             continue;
                         }
@@ -489,19 +506,24 @@ impl BookingEngine {
                                 continue;
                             }
                         }
-                        let train = station_names(
-                            train,
-                            &extension.from_station_name,
-                            &extension.to_station_name,
-                        );
+                        let candidate = NormalCandidate {
+                            train: train.clone(),
+                            seat,
+                            passenger_count: count,
+                            extension_base: Some(core_model::VerifiedExtensionBase {
+                                train_date: base.query_date.clone(),
+                                from_station: base.from_station_code.clone(),
+                                to_station: base.to_station_code.clone(),
+                            }),
+                        };
                         if !config.train_codes.is_empty()
-                            && !preferred_train(config, base)
+                            && !routes::selected(config, &base.train_code)
                             && !train_watch.is_enrolled(config, base)
                         {
-                            time_window_candidates.push((train, seat, count));
+                            time_window_candidates.push(candidate);
                         } else {
                             match self
-                                .attempt_normal(task, cancel, &session, &train, seat, count)
+                                .attempt_normal(task, cancel, &session, candidate)
                                 .await?
                             {
                                 NormalAttempt::Stop => return Ok(true),
@@ -517,9 +539,9 @@ impl BookingEngine {
             }
         }
 
-        for (train, seat, count) in time_window_candidates {
+        for candidate in time_window_candidates {
             match self
-                .attempt_normal(task, cancel, &session, &train, seat, count)
+                .attempt_normal(task, cancel, &session, candidate)
                 .await?
             {
                 NormalAttempt::Stop => return Ok(true),
@@ -687,17 +709,6 @@ fn notification_for(event: &EngineEvent) -> Option<NotifyEvent> {
     })
 }
 
-fn station_names(train: &TrainTicket, from: &str, to: &str) -> TrainTicket {
-    let mut train = train.clone();
-    if train.from_station_name == train.from_station_code && !from.is_empty() {
-        train.from_station_name = from.to_owned();
-    }
-    if train.to_station_name == train.to_station_code && !to.is_empty() {
-        train.to_station_name = to.to_owned();
-    }
-    train
-}
-
 const TRAIN_TYPES: [&str; 7] = ["G", "D", "C", "Z", "T", "K", "OTHER"];
 
 fn departure_minutes(value: &str) -> Option<u16> {
@@ -747,13 +758,6 @@ fn matches_window_and_type(config: &TaskConfig, train: &TrainTicket) -> bool {
             .any(|kind| kind.eq_ignore_ascii_case(train_type(&train.train_code)))
 }
 
-fn preferred_train(config: &TaskConfig, train: &TrainTicket) -> bool {
-    config
-        .train_codes
-        .iter()
-        .any(|code| code.eq_ignore_ascii_case(&train.train_code))
-}
-
 fn selection_tiers(config: &TaskConfig) -> impl Iterator<Item = bool> {
     [
         (!config.train_codes.is_empty()).then_some(true),
@@ -769,7 +773,8 @@ fn matches_tier(
     preferred_tier: bool,
     preferred: bool,
 ) -> bool {
-    !train.secret_str.is_empty()
+    routes::base_matches(config, train)
+        && !train.secret_str.is_empty()
         && train.train_start_date <= train.query_date
         && if preferred_tier {
             preferred
@@ -825,7 +830,7 @@ fn waitlist_candidates<'a>(
                         config,
                         train,
                         preferred,
-                        preferred_train(config, train)
+                        routes::selected(config, &train.train_code)
                             || (!config.train_codes.is_empty() && watch.is_enrolled(config, train)),
                     ) && !train.not_on_sale
                         && train.seats.get(seat) != SeatAvailability::NotOnSale
@@ -857,10 +862,7 @@ pub(super) fn cost_allowed(quoted: Option<f64>, max: Option<f64>) -> bool {
     max.is_none_or(|max| quoted.is_some_and(|quoted| quoted <= max))
 }
 
-pub(super) fn validate_strategy(
-    config: &TaskConfig,
-    telecode: impl Fn(&str) -> bool,
-) -> Result<()> {
+pub(super) fn validate_strategy(config: &TaskConfig) -> Result<()> {
     let start = config.departure_time_start.as_deref();
     let end = config.departure_time_end.as_deref();
     if [start, end]
@@ -902,12 +904,11 @@ pub(super) fn validate_strategy(
         return Err(StorageError::Conflict("替代组编号不能为空"));
     }
     if config.multi_station.enabled
-        && config.multi_station.extensions.iter().any(|candidate| {
-            !telecode(&candidate.from_station)
-                || !telecode(&candidate.to_station)
-                || candidate.from_station == candidate.to_station
-                || !valid_price(candidate.extra_cost_yuan)
-        })
+        && config
+            .multi_station
+            .extensions
+            .iter()
+            .any(|candidate| !valid_price(candidate.extra_cost_yuan))
     {
         return Err(StorageError::Conflict("延伸区间或附加费用无效"));
     }
@@ -926,7 +927,12 @@ mod tests {
             normal_candidate(
                 config,
                 trains.iter().filter(|train| {
-                    matches_tier(config, train, tier, preferred_train(config, train))
+                    matches_tier(
+                        config,
+                        train,
+                        tier,
+                        routes::selected(config, &train.train_code),
+                    )
                 }),
             )
         })
@@ -957,6 +963,23 @@ mod tests {
         train.waitlist_blocked_seats.clear();
         train.supported_seats = vec![SeatType::SecondClass];
         train
+    }
+
+    #[test]
+    fn unrestricted_and_legacy_queries_reject_other_stations_in_both_tiers() {
+        let mut config = config();
+        assert!(config.train_routes.is_empty());
+        let mut wrong = train("G1", "08:00");
+        wrong.from_station_code = "BJP".into();
+        for codes in [vec![], vec!["G1".into()], vec!["D2".into()]] {
+            config.train_codes = codes;
+            config.fallback_to_time_window = true;
+            assert!(candidate(&config, std::slice::from_ref(&wrong)).is_none());
+            assert!(
+                waitlist_candidates(&config, std::iter::once(&wrong), &TrainWatch::default())
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
@@ -1000,7 +1023,7 @@ mod tests {
         config.departure_time_start = Some("08:30".into());
         config.departure_time_end = Some("09:00".into());
         config.train_types = vec!["d".into(), "other".into()];
-        assert!(validate_strategy(&config, |_| true).is_ok());
+        assert!(validate_strategy(&config).is_ok());
         let trains = [
             train("D1", "08:29"),
             train("G2", "08:40"),
@@ -1011,12 +1034,12 @@ mod tests {
         assert!(!matches_window_and_type(&config, &train("D4", "09:01")));
         assert!(!matches_window_and_type(&config, &train("D5", "9:00")));
         config.departure_time_end = Some("24:00".into());
-        assert!(validate_strategy(&config, |_| true).is_err());
+        assert!(validate_strategy(&config).is_err());
         config.departure_time_end = Some("08:00".into());
-        assert!(validate_strategy(&config, |_| true).is_err());
+        assert!(validate_strategy(&config).is_err());
         config.departure_time_end = Some("09:00".into());
         config.train_types.push("X".into());
-        assert!(validate_strategy(&config, |_| true).is_err());
+        assert!(validate_strategy(&config).is_err());
     }
 
     #[test]
@@ -1025,7 +1048,7 @@ mod tests {
         config.waitlist.enabled = true;
         for (minutes, valid) in [(19, false), (20, true), (1440, true), (1441, false)] {
             config.waitlist.deadline_minutes_before_departure = minutes;
-            assert_eq!(validate_strategy(&config, |_| true).is_ok(), valid);
+            assert_eq!(validate_strategy(&config).is_ok(), valid);
         }
         config.seat_priorities = vec![
             SeatType::FirstClass,
@@ -1060,6 +1083,13 @@ mod tests {
         let mut watch = TrainWatch::default();
         let base = [train("G101", "08:30")];
         assert!(watch.observe(&config, "2026-12-16", &base).is_empty());
+        let mut other_station = train("G4099", "08:31");
+        other_station.to_station_code = "SHH".into();
+        assert!(
+            watch
+                .observe(&config, "2026-12-16", std::slice::from_ref(&other_station))
+                .is_empty()
+        );
         let changed = [
             train("G4099", "08:31"),
             train("D4", "08:31"),
@@ -1069,6 +1099,8 @@ mod tests {
         assert!(watch.observe(&config, "2026-12-16", &changed).is_empty());
         assert!(watch.observe(&config, "2026-12-17", &changed).is_empty());
         assert!(watch.is_enrolled(&config, &changed[0]));
+        assert!(!watch.is_enrolled(&config, &other_station));
+        assert!(waitlist_candidates(&config, std::iter::once(&other_station), &watch).is_empty());
         assert!(!watch.is_enrolled(&config, &changed[1]));
         let mut different = changed[0].clone();
         different.query_date = "2026-12-17".into();

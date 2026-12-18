@@ -15,6 +15,12 @@ impl BookingEngine {
         let Some(&(train, seat)) = candidates.first() else {
             return Ok(false);
         };
+        if candidates
+            .iter()
+            .any(|(train, _)| !routes::base_matches(&task.config, train))
+        {
+            return Ok(false);
+        }
         let Some(_guards) = self.lock_submission(task, cancel).await else {
             return Ok(true);
         };
@@ -145,6 +151,7 @@ impl BookingEngine {
             from_station_name: Some(train.from_station_name.clone()),
             to_station_name: Some(train.to_station_name.clone()),
             seat_type: seat,
+            verified_extension_base: None,
             waitlist_candidates: candidates
                 .iter()
                 .map(|(train, seat)| WaitlistOrderCandidate {

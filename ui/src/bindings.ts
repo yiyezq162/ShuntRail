@@ -425,6 +425,7 @@ export type OrderIntent_Deserialize = {
 	to_station_name?: string | null,
 	seat_type: SeatType,
 	waitlist_candidates?: WaitlistOrderCandidate_Deserialize[],
+	verified_extension_base?: VerifiedExtensionBase | null,
 	passenger_names: string[],
 	reason?: string | null,
 	created_at_ms: number,
@@ -446,6 +447,7 @@ export type OrderIntent_Serialize = {
 	to_station_name: string | null,
 	seat_type: SeatType,
 	waitlist_candidates: WaitlistOrderCandidate_Serialize[],
+	verified_extension_base?: VerifiedExtensionBase,
 	passenger_names: string[],
 	reason: string | null,
 	created_at_ms: number,
@@ -786,6 +788,7 @@ export type TaskConfig_Deserialize = {
 	to_station: string,
 	to_station_name: string,
 	train_codes: string[],
+	train_routes?: TrainRoute[],
 	departure_time_start?: string | null,
 	departure_time_end?: string | null,
 	train_types?: string[],
@@ -815,6 +818,7 @@ export type TaskConfig_Serialize = {
 	to_station: string,
 	to_station_name: string,
 	train_codes: string[],
+	train_routes: TrainRoute[],
 	departure_time_start: string | null,
 	departure_time_end: string | null,
 	train_types: string[],
@@ -894,6 +898,14 @@ export type TicketQueryResult_Serialize = {
 	elapsed_ms: number,
 	server_time_ms: number | null,
 	is_sample: boolean,
+};
+
+export type TrainRoute = {
+	train_code: string,
+	from_station: string,
+	from_station_name: string,
+	to_station: string,
+	to_station_name: string,
 };
 
 export type TrainStop = TrainStop_Serialize | TrainStop_Deserialize;
@@ -1036,6 +1048,12 @@ export type UnpaidWaitlistOrder_Serialize = {
 	prepay_yuan: number | null,
 	routes: WaitlistOrderRoute_Serialize[],
 	state: WaitlistState,
+};
+
+export type VerifiedExtensionBase = {
+	train_date: string,
+	from_station: string,
+	to_station: string,
 };
 
 export type WaitlistConfig = WaitlistConfig_Serialize | WaitlistConfig_Deserialize;

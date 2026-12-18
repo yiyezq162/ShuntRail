@@ -28,6 +28,12 @@ pub struct Route {
 
 pub struct RailMock {
     pub routes: Vec<Route>,
+    pub station_pairs: Mutex<Vec<(&'static str, &'static str)>>,
+    pub selected_pair: Mutex<Option<(&'static str, &'static str)>>,
+    pub waitlist_submits: AtomicUsize,
+    pub normal_confirms: AtomicUsize,
+    pub unpaid_queries: AtomicUsize,
+    pub unpaid: Mutex<Vec<Value>>,
     pub queries: Mutex<Vec<Segment>>,
     pub submits: Mutex<Vec<Segment>>,
     pub fares: Mutex<Vec<Segment>>,
@@ -48,6 +54,12 @@ impl RailMock {
     pub fn new(routes: Vec<Route>, database: PathBuf) -> Self {
         Self {
             routes,
+            station_pairs: Mutex::default(),
+            selected_pair: Mutex::default(),
+            waitlist_submits: AtomicUsize::new(0),
+            normal_confirms: AtomicUsize::new(0),
+            unpaid_queries: AtomicUsize::new(0),
+            unpaid: Mutex::default(),
             database,
             queries: Mutex::new(Vec::new()),
             submits: Mutex::new(Vec::new()),
@@ -91,7 +103,10 @@ pub async fn serve(mock: Arc<RailMock>) -> (String, tokio::task::JoinHandle<()>)
         )
         .route(
             "/otn/queryOrder/queryMyOrderNoComplete",
-            post(|| async { Json(json!({"status":true,"data":{"orderDBList":[]}})) }),
+            post(|State(mock): State<Arc<RailMock>>| async move {
+                mock.unpaid_queries.fetch_add(1, SeqCst);
+                Json(json!({"status":true,"data":{"orderDBList":*mock.unpaid.lock().unwrap()}}))
+            }),
         )
         .route("/otn/afterNate/chechFace", post(face))
         .route("/otn/afterNate/getSuccessRate", post(rate))
@@ -158,6 +173,23 @@ async fn query(State(mock): State<Arc<RailMock>>, Query(query): Query<FormData>)
             let flag = if route.waiting { "1" } else { "0" };
             format!("sample%2Ffixture%2B|{button}|24000G00010A|G1|JNK|AOH|{from}|{to}|08:05|12:39|04:34|{buy}|fixture|20261201||P2|||||||||||||||{stock}|||||O||{flag}|")
         }).collect();
+    let pairs = mock.station_pairs.lock().unwrap();
+    if !pairs.is_empty() {
+        rows = rows
+            .iter()
+            .flat_map(|row| {
+                pairs.iter().map(|(start, end)| {
+                    let row =
+                        row.replace(&format!("|{from}|{to}|08:"), &format!("|{start}|{end}|08:"));
+                    if pairs.len() > 1 {
+                        row.replace("sample%2Ffixture%2B", &format!("fixture-{start}-{end}"))
+                    } else {
+                        row
+                    }
+                })
+            })
+            .collect();
+    }
     if mock.multi_waitlist.load(SeqCst)
         && let Some(row) = rows.first()
     {
@@ -168,7 +200,7 @@ async fn query(State(mock): State<Arc<RailMock>>, Query(query): Query<FormData>)
         rows.push(second);
     }
     Json(
-        json!({"status":true,"data":{"result":rows,"map":{"BJP":"北京","NJH":"南京","VNP":"北京南","AOH":"上海虹桥"}}}),
+        json!({"status":true,"data":{"result":rows,"map":{"BJP":"北京","NJH":"南京","VNP":"北京南","AOH":"上海虹桥","SHH":"上海"}}}),
     )
 }
 
@@ -194,13 +226,16 @@ async fn submit(State(mock): State<Arc<RailMock>>, Form(form): Form<FormData>) -
         "南京" => "NJH",
         _ => panic!("unexpected boarding station"),
     };
-    assert_eq!(form["query_to_station_name"], "上海虹桥");
+    let to = match form["query_to_station_name"].as_str() {
+        "上海虹桥" => "AOH",
+        "上海" => "SHH",
+        _ => panic!("unexpected arrival station"),
+    };
+    if let Some((start, end)) = *mock.selected_pair.lock().unwrap() {
+        assert!(form["secretStr"] == format!("fixture-{start}-{end}"));
+    }
     assert_eq!(form["train_date"], form["back_train_date"]);
-    let segment = (
-        from.to_owned(),
-        "AOH".to_owned(),
-        form["train_date"].clone(),
-    );
+    let segment = (from.to_owned(), to.to_owned(), form["train_date"].clone());
     mock.submits.lock().unwrap().push(segment.clone());
     *mock.current.lock().unwrap() = Some(segment);
     Json(json!({"status":true}))
@@ -248,6 +283,7 @@ fn assert_intent(mock: &RailMock, kind: &str) {
 }
 
 async fn confirm(State(mock): State<Arc<RailMock>>, Form(form): Form<FormData>) -> Json<Value> {
+    mock.normal_confirms.fetch_add(1, SeqCst);
     assert_intent(&mock, "normal_booking");
     let names = form["passengerTicketStr"]
         .split('_')
@@ -257,11 +293,13 @@ async fn confirm(State(mock): State<Arc<RailMock>>, Form(form): Form<FormData>) 
     Json(json!({"status":true,"data":{"submitStatus":true}}))
 }
 
-fn expected_waitlist_secrets(mock: &RailMock) -> &'static str {
-    if mock.multi_waitlist.load(SeqCst) {
-        "sample/fixture+#O|second/fixture+#O|second/fixture+#M|"
+fn expected_waitlist_secrets(mock: &RailMock) -> String {
+    if let Some((from, to)) = *mock.selected_pair.lock().unwrap() {
+        format!("fixture-{from}-{to}#O|")
+    } else if mock.multi_waitlist.load(SeqCst) {
+        "sample/fixture+#O|second/fixture+#O|second/fixture+#M|".into()
     } else {
-        "sample/fixture+#O|"
+        "sample/fixture+#O|".into()
     }
 }
 
@@ -289,6 +327,7 @@ async fn waitlist_submit(
     State(mock): State<Arc<RailMock>>,
     Form(form): Form<FormData>,
 ) -> Json<Value> {
+    mock.waitlist_submits.fetch_add(1, SeqCst);
     assert_eq!(form["secretList"], expected_waitlist_secrets(&mock));
     Json(json!({"status":true,"data":{"flag":true}}))
 }
