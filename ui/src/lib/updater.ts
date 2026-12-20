@@ -1,6 +1,6 @@
 import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
 
-export const APP_CURRENT_VERSION = "0.1.0";
+export const APP_CURRENT_VERSION = "0.1.1";
 export const GITHUB_RELEASES_API_URL =
   "https://api.github.com/repos/yiyezq162/ShuntRail/releases/latest";
 export const GITHUB_RELEASES_PAGE_URL =

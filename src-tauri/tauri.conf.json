@@ -1,6 +1,6 @@
 {
   "productName": "ShuntRail",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "identifier": "com.shuntrail.app",
   "build": {
     "beforeDevCommand": { "script": "pnpm dev", "cwd": "../ui" },

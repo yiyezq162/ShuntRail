@@ -3,7 +3,7 @@
 [![main 分支桌面构建状态](https://github.com/yiyezq162/ShuntRail/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/yiyezq162/ShuntRail/actions/workflows/build.yml?branch=main&query=branch%3Amain)
 [![GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue)](LICENSE)
 
-ShuntRail v0.1.0 是一款非官方的 12306 桌面购票工具。你可以查询余票，按日期、车次、出发时段和席别设置购票任务，在「我的任务」跟踪订单。任务可配置无票转候补，也可按需开启通知和支付宝自动付款。
+ShuntRail v0.1.1 是一款非官方的 12306 桌面购票工具。你可以查询余票，按日期、车次、出发时段和席别设置购票任务，在「我的任务」跟踪订单。任务可配置无票转候补，也可按需开启通知和支付宝自动付款。
 
 桌面构建面向 **macOS 14 及以上版本**和 **Windows**。Windows 上的持久登录会话需要 WebView2 Runtime 101 或更高版本。Linux 暂不支持持久会话。单独运行网页前端无法使用桌面登录和支付功能。
 
