@@ -53,17 +53,30 @@ export const SEAT_TYPE_ORDER: ReadonlyArray<SeatType> = [
   "NoSeat",
 ];
 
+export function getSeatMeta(seatType: SeatType | string): SeatMeta | null {
+  if (typeof seatType !== "string") return null;
+  return (SEAT_META as Record<string, SeatMeta | undefined>)[seatType] ?? null;
+}
+
+export function getSeatLabelZh(seatType: SeatType | string): string {
+  const meta = getSeatMeta(seatType);
+  if (meta) return meta.zh;
+  return typeof seatType === "string" && seatType.trim() ? seatType : "未知席别";
+}
+
 export function getSeatAvailability(
-  seats: SeatInventory,
-  seatType: SeatType,
+  seats: SeatInventory | null | undefined,
+  seatType: SeatType | string,
 ): SeatAvailability {
-  return seats[SEAT_META[seatType].field];
+  const meta = getSeatMeta(seatType);
+  if (!seats || !meta) return "None";
+  return seats[meta.field] ?? "None";
 }
 
 export function isSeatAvailable(avail: SeatAvailability): boolean {
   if (avail === "Many") return true;
   if (typeof avail === "object" && avail !== null && "Count" in avail) {
-    return avail.Count > 0;
+    return typeof avail.Count === "number" && avail.Count > 0;
   }
   return false;
 }
@@ -77,33 +90,50 @@ export function isSeatNotOnSale(avail: SeatAvailability): boolean {
 }
 
 export function trainHasAvailableSeat(train: TrainTicket): boolean {
-  if (train.not_on_sale) return false;
+  if (train.not_on_sale === true) return false;
   return SEAT_TYPE_ORDER.some((seatType) =>
     isSeatAvailable(getSeatAvailability(train.seats, seatType)),
   );
 }
 
 export function trainHasWaitlist(train: TrainTicket): boolean {
-  if (train.not_on_sale) return false;
-  return (
-    train.waitlist_eligible ||
-    SEAT_TYPE_ORDER.some((seatType) =>
+  if (train.not_on_sale === true) return false;
+  const blocked = Array.isArray(train.waitlist_blocked_seats)
+    ? train.waitlist_blocked_seats
+    : [];
+  const supported = Array.isArray(train.supported_seats)
+    ? train.supported_seats
+    : [];
+  if (train.waitlist_eligible === true) {
+    return SEAT_TYPE_ORDER.some(
+      (seatType) =>
+        !blocked.includes(seatType) &&
+        (supported.includes(seatType) ||
+          isSeatWaitlist(getSeatAvailability(train.seats, seatType))),
+    );
+  }
+  return SEAT_TYPE_ORDER.some(
+    (seatType) =>
+      !blocked.includes(seatType) &&
       isSeatWaitlist(getSeatAvailability(train.seats, seatType)),
-    )
   );
 }
 
-export function formatSeatListZh(seats: ReadonlyArray<SeatType>): string {
-  return seats.map((seat) => SEAT_META[seat].zh).join("、");
+export function formatSeatListZh(
+  seats: ReadonlyArray<SeatType | string> | null | undefined,
+): string {
+  if (!Array.isArray(seats) || seats.length === 0) return "--";
+  return seats.map((seat) => getSeatLabelZh(seat)).join("、");
 }
 
 export function getSeatPrice(
   train: TrainTicket,
-  seat: SeatType,
+  seat: SeatType | string,
 ): number | null {
   const prices = train.seat_prices;
-  if (!prices) return null;
-  const value = prices[SEAT_META[seat].field];
+  const meta = getSeatMeta(seat);
+  if (!prices || !meta) return null;
+  const value = prices[meta.field];
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 

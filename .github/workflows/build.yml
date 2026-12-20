@@ -38,6 +38,9 @@ jobs:
       - run: pnpm --dir ui build
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: Reject generated bindings drift
+        shell: bash
+        run: git diff --exit-code -- ui/src/bindings.ts
       - name: Build installers
         id: package
         if: >-

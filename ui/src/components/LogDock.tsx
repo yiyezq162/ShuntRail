@@ -10,7 +10,7 @@ import {
 } from "lucide-react";
 import {
   LOG_FILTER_OPTIONS,
-  LOG_LEVEL_META,
+  getLogLevelMeta,
   getLogSourceLabel,
 } from "../lib/logMap";
 import { cn, formatLogTimestamp } from "../lib/utils";
@@ -46,7 +46,7 @@ export function LogDock() {
     }
     const text = filteredLogs
       .map((entry) => {
-        const levelMeta = LOG_LEVEL_META[entry.level];
+        const levelMeta = getLogLevelMeta(entry.level);
         const sourceLabel = getLogSourceLabel(entry.source);
         return `[${formatLogTimestamp(entry.ts_ms)}] [${levelMeta.zh}] [${sourceLabel}] ${entry.message}`;
       })
@@ -207,7 +207,7 @@ export function LogDock() {
           </div>
         ) : (
           filteredLogs.map((entry) => {
-            const levelMeta = LOG_LEVEL_META[entry.level];
+            const levelMeta = getLogLevelMeta(entry.level);
             const sourceLabel = getLogSourceLabel(entry.source);
             return (
               <div

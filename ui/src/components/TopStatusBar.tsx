@@ -14,8 +14,9 @@ import {
   Search,
   Sun,
 } from "lucide-react";
-import { cn, formatClockHMS } from "../lib/utils";
+import { cn, formatClockHMS, isKnownOrderIntentStatus } from "../lib/utils";
 import { useAppStore, type PrimaryViewId } from "../store/useAppStore";
+import { UpdateEntryButton } from "./UpdateEntryButton";
 import { Button } from "./ui/button";
 
 function ShuntRailLogo() {
@@ -90,7 +91,7 @@ export function TopStatusBar() {
   const queryPathDisplay = lastQueryPath ?? appStatus?.query_path ?? null;
 
   const session = appStatus?.session;
-  const loggedIn = session?.logged_in ?? false;
+  const loggedIn = session?.logged_in === true;
 
   const monitoringCount = tasks.filter(
     (t) => t.state === "Monitoring" || t.state === "WaitlistActive",
@@ -99,7 +100,7 @@ export function TopStatusBar() {
     (t) => t.state === "LockedPendingPay",
   ).length;
   const unresolvedIntentCount = orderIntents.filter(
-    (i) => i.status === "UnknownResult",
+    (i) => i.status === "UnknownResult" || !isKnownOrderIntentStatus(i.status),
   ).length;
 
   const stoppingAll = taskMutationId === "__stop_all__";
@@ -277,7 +278,11 @@ export function TopStatusBar() {
               className="flex items-center gap-1.5 text-[11.5px] font-medium text-emerald-700 dark:text-emerald-300 whitespace-nowrap"
               title={
                 session
-                  ? `12306 已登录（${session.cookie_count} 个 Cookie，${session.http_only_count} 个 HttpOnly）`
+                  ? `12306 已登录（${session.cookie_count} 个 Cookie，${session.http_only_count} 个 HttpOnly${
+                      typeof session.last_checked_ms === "number"
+                        ? ` · 最近保活 ${formatClockHMS(session.last_checked_ms)}`
+                        : ""
+                    }）`
                   : "12306 已登录"
               }
             >
@@ -319,6 +324,8 @@ export function TopStatusBar() {
             </span>
           </Button>
         )}
+
+        <UpdateEntryButton />
 
         <div className="h-4 w-px bg-border" />
 

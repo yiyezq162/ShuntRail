@@ -103,11 +103,20 @@ import {
   getTomorrowDateString,
   getTrainSelectionKey,
   isBeyondPresaleWindow,
+  isKnownOrderIntentStatus,
+  isKnownTaskState,
+  isPayPhaseTerminal,
   matchesStations,
   shiftDateString,
   type TimeWindowFilter,
   type TrainTypeCategory,
 } from "../lib/utils";
+import {
+  ipcCheckAppUpdate,
+  ipcDownloadAndInstallUpdate,
+  type AppUpdateInfo,
+  type AppUpdateProgress,
+} from "../lib/updater";
 
 const MAX_LOG_ENTRIES = 500;
 const MAX_TOAST_QUEUE = 12;
@@ -131,6 +140,17 @@ let tasksReadSeq = 0;
 let intentsReadSeq = 0;
 let taskStateSeq = 0;
 let payStateSeq = 0;
+let paySessionReadSeq = 0;
+let payWarmupSeq = 0;
+let cdnStateSeq = 0;
+let notifySettingsSeq = 0;
+let notifySecretsSeq = 0;
+let autoPaySettingsSeq = 0;
+let payCredentialsSeq = 0;
+let groupsSeq = 0;
+let unpaidOrdersSeq = 0;
+let updateCheckSeq = 0;
+let keepaliveInFlight = false;
 
 function shouldApplyPaySession(
   current: PaySessionSnapshot_Serialize | null,
@@ -139,7 +159,37 @@ function shouldApplyPaySession(
   if (!current) return true;
   if (next.generation > current.generation) return true;
   if (next.generation < current.generation) return false;
-  return next.updated_at_ms >= current.updated_at_ms;
+  if (next.updated_at_ms > current.updated_at_ms) return true;
+  if (next.updated_at_ms < current.updated_at_ms) return false;
+  if (isPayPhaseTerminal(current.phase) && !isPayPhaseTerminal(next.phase)) {
+    return false;
+  }
+  return true;
+}
+
+function shouldApplyPayWarmup(
+  current: PayWarmupStatus_Serialize | null,
+  next: PayWarmupStatus_Serialize,
+): boolean {
+  if (!current) return true;
+  if (
+    typeof current.updated_at_ms === "number" &&
+    typeof next.updated_at_ms === "number" &&
+    next.updated_at_ms < current.updated_at_ms
+  ) {
+    return false;
+  }
+  if (
+    current.completed === true &&
+    next.completed !== true &&
+    next.window_open !== true &&
+    (current.updated_at_ms === null ||
+      next.updated_at_ms === null ||
+      next.updated_at_ms <= current.updated_at_ms)
+  ) {
+    return false;
+  }
+  return true;
 }
 
 const LOGIN_WINDOW_GRACE_MS = 2500;
@@ -419,6 +469,12 @@ export interface AppStoreState {
   lastCdnDiscovery: CdnDiscoveryReport | null;
   lastCdnProbe: CdnProbeReport | null;
 
+  // In-app Updater
+  updateInfo: AppUpdateInfo | null;
+  updateChecking: boolean;
+  updateProgress: AppUpdateProgress | null;
+  updateError: string | null;
+
   activeView: PrimaryViewId;
   createTaskModalOpen: boolean;
   loginWaitingSinceMs: number | null;
@@ -439,12 +495,16 @@ export interface AppStoreState {
   initializeApp: () => Promise<void>;
   refreshAppStatus: (quiet?: boolean) => Promise<void>;
   pollStartupAndLoginStatus: () => Promise<void>;
+  keepaliveSession: () => Promise<void>;
   clearLoginWaiting: () => void;
   syncClock: () => Promise<void>;
   openLoginWindow: () => Promise<void>;
   syncLoginSession: () => Promise<void>;
   logoutSession: () => Promise<void>;
   loadStations: (forceRefresh: boolean) => Promise<void>;
+  checkAppUpdate: (options?: { silent?: boolean }) => Promise<AppUpdateInfo | null>;
+  installAppUpdate: () => Promise<void>;
+  clearUpdateError: () => void;
 
   setFromStation: (station: Station) => void;
   setToStation: (station: Station) => void;
@@ -474,8 +534,8 @@ export interface AppStoreState {
 
   fetchPassengers: () => Promise<void>;
   loadCachedPassengers: () => Promise<void>;
-  refreshTasks: (quiet?: boolean) => Promise<void>;
-  refreshOrderIntents: (limit?: number, quiet?: boolean) => Promise<void>;
+  refreshTasks: (quiet?: boolean) => Promise<boolean>;
+  refreshOrderIntents: (limit?: number, quiet?: boolean) => Promise<boolean>;
   refreshPhase2State: (intentLimit?: number) => Promise<void>;
   pollMonitoringState: () => Promise<void>;
   createTask: (
@@ -557,7 +617,9 @@ export interface AppStoreState {
 }
 
 function activeAccount(snapshot: AppStatusSnapshot_Serialize | null) {
-  return snapshot?.session.logged_in ? snapshot.session.account_id : null;
+  return snapshot?.session?.logged_in === true
+    ? snapshot.session.account_id
+    : null;
 }
 
 // Change ownership atomically. An epoch also distinguishes logout and re-login
@@ -571,6 +633,9 @@ function applyStatus(snapshot: AppStatusSnapshot_Serialize) {
     taskStateSeq += 1;
     tasksReadSeq += 1;
     intentsReadSeq += 1;
+    unpaidOrdersSeq += 1;
+    payStateSeq += 1;
+    paySessionReadSeq += 1;
   }
   useAppStore.setState({
     appStatus: snapshot,
@@ -595,6 +660,9 @@ function applyStatus(snapshot: AppStatusSnapshot_Serialize) {
       unpaidOrdersQueried: false,
       lastPostPayOutcome: null,
       postPayChecking: false,
+      ...(state.paySession && !state.paySession.is_mock_test
+        ? { paySession: null }
+        : {}),
     }),
   });
   if (changed && account) {
@@ -749,6 +817,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   lastCdnDiscovery: null,
   lastCdnProbe: null,
 
+  updateInfo: null,
+  updateChecking: false,
+  updateProgress: null,
+  updateError: null,
+
   activeView: "tickets",
   createTaskModalOpen: false,
   loginWaitingSinceMs: null,
@@ -828,6 +901,9 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     } finally {
       set({ stationsLoading: false });
     }
+
+    // Non-blocking background update check; never blocks normal app usage when offline.
+    void get().checkAppUpdate({ silent: true });
   },
 
   refreshAppStatus: async (quiet = false) => {
@@ -844,14 +920,150 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   pollStartupAndLoginStatus: async () => {
     if (!isTauriRuntime()) return;
+    const cdnSeq = ++cdnStateSeq;
     const [, cdnRes] = await Promise.allSettled([
       get().refreshAppStatus(true),
       ipcGetCdnStatus(),
     ]);
-    if (cdnRes.status === "fulfilled") {
+    if (cdnRes.status === "fulfilled" && cdnSeq === cdnStateSeq) {
       set({ cdnStatus: cdnRes.value });
     }
   },
+
+  keepaliveSession: async () => {
+    if (!isTauriRuntime() || keepaliveInFlight) return;
+    const state = get();
+    const snapshot = state.appStatus;
+    if (
+      !snapshot ||
+      snapshot.session.logged_in !== true ||
+      snapshot.session.login_window_open === true ||
+      state.sessionBusy ||
+      state.loginWaitingSinceMs !== null ||
+      Boolean(snapshot.maintenance_notice)
+    ) {
+      return;
+    }
+    keepaliveInFlight = true;
+    const epoch = state.sessionEpoch;
+    const seq = ++statusReadSeq;
+    try {
+      const session = await ipcSyncLoginSession();
+      if (epoch !== get().sessionEpoch || seq !== statusReadSeq) return;
+      const latestSnapshot = get().appStatus;
+      if (!latestSnapshot) return;
+      const expired =
+        latestSnapshot.session.logged_in === true && session.logged_in !== true;
+      applyStatus({
+        ...latestSnapshot,
+        session,
+        task_state:
+          session.logged_in === true &&
+          session.account_id === activeAccount(latestSnapshot)
+            ? latestSnapshot.task_state
+            : "Idle",
+      });
+      if (expired) {
+        get().pushToast(
+          "warn",
+          "检测到 12306 登录态已失效，请重新登录后再拉取乘车人或创建任务",
+        );
+      }
+    } catch {
+      // Quietly ignore transient keepalive errors so background checks do not disturb the user.
+    } finally {
+      keepaliveInFlight = false;
+    }
+  },
+
+  checkAppUpdate: async (options = {}) => {
+    const { silent = false } = options;
+    if (get().updateChecking) return get().updateInfo;
+    const seq = ++updateCheckSeq;
+    set({ updateChecking: true, ...(silent ? {} : { updateError: null }) });
+    try {
+      const info = await ipcCheckAppUpdate(get().appStatus?.platform ?? null);
+      if (seq !== updateCheckSeq) return null;
+      set({ updateInfo: info, updateError: null });
+      return info;
+    } catch (error) {
+      if (seq !== updateCheckSeq) return null;
+      if (!silent) {
+        const message = `检查更新失败: ${formatIpcError(error)}`;
+        set({ updateError: message });
+        get().pushToast("warn", message);
+      }
+      return null;
+    } finally {
+      if (seq === updateCheckSeq) {
+        set({ updateChecking: false });
+      }
+    }
+  },
+
+  installAppUpdate: async () => {
+    const currentProgress = get().updateProgress;
+    if (
+      currentProgress &&
+      (currentProgress.stage === "downloading" ||
+        currentProgress.stage === "installing" ||
+        currentProgress.stage === "restarting")
+    ) {
+      return;
+    }
+    set({
+      updateError: null,
+      updateProgress: {
+        stage: "downloading",
+        downloaded_bytes: 0,
+        total_bytes: null,
+        percent: null,
+        message: "正在准备下载更新…",
+      },
+    });
+    try {
+      await ipcDownloadAndInstallUpdate((progress) => {
+        set({ updateProgress: progress });
+      });
+      set((state) => ({
+        updateProgress: state.updateProgress
+          ? {
+              ...state.updateProgress,
+              stage:
+                state.updateProgress.stage === "restarting"
+                  ? "restarting"
+                  : "done",
+              percent: 100,
+              message:
+                state.updateProgress.stage === "restarting"
+                  ? state.updateProgress.message
+                  : "更新已准备就绪，正在完成安装与重启…",
+            }
+          : {
+              stage: "done",
+              downloaded_bytes: 0,
+              total_bytes: null,
+              percent: 100,
+              message: "更新已完成",
+            },
+      }));
+    } catch (error) {
+      const message = `自动更新失败: ${formatIpcError(error)}（可使用下方手动下载链接更新）`;
+      set({
+        updateError: message,
+        updateProgress: {
+          stage: "error",
+          downloaded_bytes: 0,
+          total_bytes: null,
+          percent: null,
+          message,
+        },
+      });
+      get().pushToast("error", message);
+    }
+  },
+
+  clearUpdateError: () => set({ updateError: null }),
 
   clearLoginWaiting: () => set({ loginWaitingSinceMs: null }),
 
@@ -1197,18 +1409,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   refreshTasks: async (quiet = false) => {
     const account = activeAccount(get().appStatus);
-    if (!account) return;
+    if (!account) return false;
     const seq = ++tasksReadSeq;
     const version = taskStateSeq;
     if (!quiet) set({ tasksLoading: true });
     try {
       const tasks = await ipcListTasks();
-      if (seq !== tasksReadSeq || version !== taskStateSeq) return;
-      set({ tasks: tasks.filter((task) => task.config.account_id === account) });
+      if (seq !== tasksReadSeq || version !== taskStateSeq) return false;
+      set({
+        tasks: Array.isArray(tasks)
+          ? tasks.filter((task) => task?.config?.account_id === account)
+          : [],
+      });
+      return true;
     } catch (error) {
       if (!quiet && seq === tasksReadSeq && version === taskStateSeq) {
         get().pushToast("error", `获取任务列表失败: ${formatIpcError(error)}`);
       }
+      return false;
     } finally {
       if (seq === tasksReadSeq && get().tasksLoading) set({ tasksLoading: false });
     }
@@ -1216,18 +1434,24 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   refreshOrderIntents: async (limit = 30, quiet = false) => {
     const account = activeAccount(get().appStatus);
-    if (!account) return;
+    if (!account) return false;
     const seq = ++intentsReadSeq;
     const version = taskStateSeq;
     if (!quiet) set({ intentsLoading: true });
     try {
       const orderIntents = await ipcListOrderIntents(limit);
-      if (seq !== intentsReadSeq || version !== taskStateSeq) return;
-      set({ orderIntents: orderIntents.filter((intent) => intent.account_id === account) });
+      if (seq !== intentsReadSeq || version !== taskStateSeq) return false;
+      set({
+        orderIntents: Array.isArray(orderIntents)
+          ? orderIntents.filter((intent) => intent?.account_id === account)
+          : [],
+      });
+      return true;
     } catch (error) {
       if (!quiet && seq === intentsReadSeq && version === taskStateSeq) {
         get().pushToast("error", `获取下单记录失败: ${formatIpcError(error)}`);
       }
+      return false;
     } finally {
       if (seq === intentsReadSeq && get().intentsLoading) set({ intentsLoading: false });
     }
@@ -1402,11 +1626,12 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   queryUnpaidOrders: async () => {
     if (get().unpaidOrdersLoading) return;
+    const seq = ++unpaidOrdersSeq;
     set({ unpaidOrdersLoading: true });
     const epoch = get().sessionEpoch;
     try {
       const unpaidOrders = await ipcQueryUnpaidOrders();
-      if (epoch !== get().sessionEpoch) return;
+      if (epoch !== get().sessionEpoch || seq !== unpaidOrdersSeq) return;
       set({
         unpaidOrders,
         unpaidOrdersQueried: true,
@@ -1418,24 +1643,30 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           : "当前没有 12306 未完成订单",
       );
     } catch (error) {
-      if (epoch !== get().sessionEpoch) return;
+      if (epoch !== get().sessionEpoch || seq !== unpaidOrdersSeq) return;
       get().pushToast("error", `查询未完成订单失败: ${formatIpcError(error)}`);
     } finally {
-      if (epoch === get().sessionEpoch) set({ unpaidOrdersLoading: false });
+      if (epoch === get().sessionEpoch && seq === unpaidOrdersSeq) {
+        set({ unpaidOrdersLoading: false });
+      }
     }
   },
 
   dismissReconcileOutcome: () => set({ lastReconcileOutcome: null }),
 
   refreshAlternativeGroups: async () => {
+    const seq = ++groupsSeq;
     set({ groupsLoading: true });
     try {
       const alternativeGroups = await ipcListAlternativeGroups();
+      if (seq !== groupsSeq) return;
       set({ alternativeGroups });
     } catch (error) {
-      get().pushToast("error", `加载替代组失败: ${formatIpcError(error)}`);
+      if (seq === groupsSeq) {
+        get().pushToast("error", `加载替代组失败: ${formatIpcError(error)}`);
+      }
     } finally {
-      set({ groupsLoading: false });
+      if (seq === groupsSeq) set({ groupsLoading: false });
     }
   },
 
@@ -1515,28 +1746,36 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     })),
 
   loadNotifySettings: async () => {
+    const seq = ++notifySettingsSeq;
     set({ notifyLoading: true });
     try {
       const notifySettings = await ipcGetNotifySettings();
+      if (seq !== notifySettingsSeq) return;
       set({ notifySettings });
     } catch (error) {
-      get().pushToast("error", `加载通知配置失败: ${formatIpcError(error)}`);
+      if (seq === notifySettingsSeq) {
+        get().pushToast("error", `加载通知配置失败: ${formatIpcError(error)}`);
+      }
     } finally {
-      set({ notifyLoading: false });
+      if (seq === notifySettingsSeq) set({ notifyLoading: false });
     }
   },
 
   saveNotifySettings: async (settings) => {
     if (get().notifySaving) return false;
+    const seq = ++notifySettingsSeq;
     set({ notifySaving: true });
     try {
       const saved = await ipcSaveNotifySettings(settings);
+      notifySettingsSeq += 1;
       set({ notifySettings: saved });
       get().pushToast("success", "已保存多渠道通知配置");
       await get().refreshNotifySecretsStatus();
       return true;
     } catch (error) {
-      get().pushToast("error", `保存通知配置失败: ${formatIpcError(error)}`);
+      if (seq <= notifySettingsSeq) {
+        get().pushToast("error", `保存通知配置失败: ${formatIpcError(error)}`);
+      }
       return false;
     } finally {
       set({ notifySaving: false });
@@ -1544,19 +1783,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   refreshNotifySecretsStatus: async () => {
+    const seq = ++notifySecretsSeq;
     try {
       const notifySecretsStatus = await ipcGetNotifySecretsStatus();
+      if (seq !== notifySecretsSeq) return;
       set({ notifySecretsStatus });
     } catch (error) {
-      get().pushToast("error", `获取通知密钥状态失败: ${formatIpcError(error)}`);
+      if (seq === notifySecretsSeq) {
+        get().pushToast("error", `获取通知密钥状态失败: ${formatIpcError(error)}`);
+      }
     }
   },
 
   clearNotifySecret: async (channel) => {
     if (get().notifySecretClearing !== null) return;
+    notifySecretsSeq += 1;
     set({ notifySecretClearing: channel });
     try {
       const notifySecretsStatus = await ipcClearNotifySecret(channel);
+      notifySecretsSeq += 1;
       set({ notifySecretsStatus });
       get().pushToast("success", `已从系统钥匙串清除 ${channel} 凭据`);
     } catch (error) {
@@ -1587,19 +1832,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   clearNotifyReport: () => set({ lastNotifyReport: null }),
 
   loadAutoPaySettings: async () => {
+    const seq = ++autoPaySettingsSeq;
     try {
       const autoPaySettings = await ipcGetAutoPaySettings();
+      if (seq !== autoPaySettingsSeq) return;
       set({ autoPaySettings });
     } catch (error) {
-      get().pushToast("error", `加载自动支付策略失败: ${formatIpcError(error)}`);
+      if (seq === autoPaySettingsSeq) {
+        get().pushToast("error", `加载自动支付策略失败: ${formatIpcError(error)}`);
+      }
     }
   },
 
   saveAutoPaySettings: async (settings) => {
     if (get().autoPaySaving) return;
+    autoPaySettingsSeq += 1;
     set({ autoPaySaving: true });
     try {
       const saved = await ipcSaveAutoPaySettings(settings);
+      autoPaySettingsSeq += 1;
       set({ autoPaySettings: saved });
       get().pushToast("success", "已保存本机自动支付策略");
     } catch (error) {
@@ -1610,22 +1861,28 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   },
 
   refreshPayCredentialsStatus: async () => {
+    const seq = ++payCredentialsSeq;
     try {
       const payCredentialsStatus = await ipcGetPayCredentialsStatus();
+      if (seq !== payCredentialsSeq) return;
       set({ payCredentialsStatus });
     } catch (error) {
-      get().pushToast("error", `获取支付凭据状态失败: ${formatIpcError(error)}`);
+      if (seq === payCredentialsSeq) {
+        get().pushToast("error", `获取支付凭据状态失败: ${formatIpcError(error)}`);
+      }
     }
   },
 
   savePayCredentials: async (alipayAccount, payPassword) => {
     if (get().payCredentialsBusy) return false;
+    payCredentialsSeq += 1;
     set({ payCredentialsBusy: true });
     try {
       const payCredentialsStatus = await ipcSavePayCredentials(
         alipayAccount,
         payPassword,
       );
+      payCredentialsSeq += 1;
       set({ payCredentialsStatus });
       get().pushToast("success", "已将脱敏标识与支付凭据写入系统钥匙串");
       return true;
@@ -1639,9 +1896,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   deletePayCredentials: async () => {
     if (get().payCredentialsBusy) return;
+    payCredentialsSeq += 1;
     set({ payCredentialsBusy: true });
     try {
       const payCredentialsStatus = await ipcDeletePayCredentials();
+      payCredentialsSeq += 1;
       set({ payCredentialsStatus });
       get().pushToast("info", "已从系统钥匙串清除支付凭据");
     } catch (error) {
@@ -1666,10 +1925,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   refreshPaySessionSnapshot: async () => {
     if (!isTauriRuntime()) return;
-    const seq = payStateSeq;
+    const stateSeq = payStateSeq;
+    const readSeq = ++paySessionReadSeq;
     try {
       const paySession = await ipcGetPaySessionSnapshot();
-      if (seq !== payStateSeq) return;
+      if (stateSeq !== payStateSeq || readSeq !== paySessionReadSeq) return;
       set((state) =>
         shouldApplyPaySession(state.paySession, paySession)
           ? { paySession }
@@ -1682,11 +1942,14 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   refreshPayWarmupStatus: async () => {
     if (!isTauriRuntime()) return;
+    const seq = ++payWarmupSeq;
     try {
-      const prev = get().payWarmupStatus;
       const payWarmupStatus = await ipcGetPayWarmupStatus();
+      if (seq !== payWarmupSeq) return;
+      const prev = get().payWarmupStatus;
+      if (!shouldApplyPayWarmup(prev, payWarmupStatus)) return;
       set({ payWarmupStatus });
-      if (prev && !prev.completed && payWarmupStatus.completed) {
+      if (prev && prev.completed !== true && payWarmupStatus.completed === true) {
         get().pushToast("success", "支付宝本机设备信任预热已完成");
       }
     } catch {
@@ -1697,9 +1960,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   startAutoPayForOrder: async (target) => {
     if (get().payActionBusy) return;
     payStateSeq += 1;
+    paySessionReadSeq += 1;
     set({ payActionBusy: true, lastPostPayOutcome: null });
     try {
       const paySession = await ipcStartAutoPayForOrder(target);
+      paySessionReadSeq += 1;
       set({
         paySession,
         activeView: "autopay",
@@ -1715,9 +1980,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   runMockCashierPayTest: async (simulateRisk) => {
     if (get().payActionBusy) return;
     payStateSeq += 1;
+    paySessionReadSeq += 1;
     set({ payActionBusy: true, lastPostPayOutcome: null });
     try {
       const paySession = await ipcRunMockCashierPayTest(simulateRisk);
+      paySessionReadSeq += 1;
       set({ paySession });
     } catch (error) {
       get().pushToast("error", `模拟收银台测试失败: ${formatIpcError(error)}`);
@@ -1729,9 +1996,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   runOfflineRehearsal: async (scenario = "full_flow") => {
     if (get().payActionBusy) return;
     payStateSeq += 1;
+    paySessionReadSeq += 1;
     set({ payActionBusy: true, lastPostPayOutcome: null });
     try {
       const paySession = await ipcRunOfflineRehearsal(scenario);
+      paySessionReadSeq += 1;
       set({ paySession });
       get().pushToast(
         "info",
@@ -1748,6 +2017,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   openPayWarmupWindow: async () => {
     if (get().payActionBusy) return;
+    payWarmupSeq += 1;
     set({ payActionBusy: true });
     try {
       await ipcOpenPayWarmupWindow();
@@ -1766,9 +2036,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   triggerManualPayTakeover: async (reason) => {
     if (get().payActionBusy) return;
     payStateSeq += 1;
+    paySessionReadSeq += 1;
     set({ payActionBusy: true });
     try {
       const paySession = await ipcTriggerManualPayTakeover(reason);
+      paySessionReadSeq += 1;
       set({ paySession });
     } catch (error) {
       get().pushToast("error", `触发人工接管失败: ${formatIpcError(error)}`);
@@ -1780,9 +2052,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   dismissPayTakeover: async () => {
     if (get().payActionBusy) return;
     payStateSeq += 1;
+    paySessionReadSeq += 1;
     set({ payActionBusy: true });
     try {
       const paySession = await ipcDismissPayTakeover();
+      paySessionReadSeq += 1;
       set({ paySession });
       get().pushToast("info", "已关闭人工接管提示");
     } catch (error) {
@@ -1803,12 +2077,13 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   verifyPostPayOrder: async (orderNo) => {
     if (get().postPayChecking) return;
     payStateSeq += 1;
+    paySessionReadSeq += 1;
     set({ postPayChecking: true });
     const epoch = get().sessionEpoch;
     try {
       const outcome = await ipcVerifyPostPayOrder(orderNo);
       if (epoch !== get().sessionEpoch) return;
-      if (outcome.confirmed_paid) {
+      if (outcome.confirmed_paid === true) {
         set({ lastPostPayOutcome: null });
         get().pushToast(
           "success",
@@ -1820,7 +2095,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
           "info",
           "已确认订单在 12306 取消，锁单已自动解除",
         );
-      } else if (outcome.still_unpaid) {
+      } else if (outcome.still_unpaid === true) {
         set({ lastPostPayOutcome: outcome });
         get().pushToast(
           "warn",
@@ -1834,7 +2109,10 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         );
       } else {
         set({ lastPostPayOutcome: outcome });
-        get().pushToast("info", outcome.message);
+        get().pushToast(
+          "warn",
+          outcome.message || "订单状态存在部分退票或未知状态，请前往 12306 人工核对",
+        );
       }
       await Promise.allSettled([
         get().refreshPaySessionSnapshot(),
@@ -1856,6 +2134,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
     if (get().taskMutationId !== null) return;
     taskStateSeq += 1;
     payStateSeq += 1;
+    paySessionReadSeq += 1;
     set({ taskMutationId: taskId });
     const epoch = get().sessionEpoch;
     try {
@@ -1864,31 +2143,75 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
         ipcDismissCancelledOrder(taskId, orderNo),
       ]);
       if (epoch !== get().sessionEpoch) return;
-      await Promise.allSettled([
-        get().refreshPhase2State(20),
+      const [tasksRefreshed, intentsRefreshed] = await Promise.all([
+        get().refreshTasks(true),
+        get().refreshOrderIntents(20, true),
         get().refreshPaySessionSnapshot(),
-        get().refreshAppStatus(),
+        get().refreshAppStatus(true),
       ]);
       if (epoch !== get().sessionEpoch) return;
 
-      const paid = get().tasks.some(
-        (task) =>
-          task.id === taskId &&
-          task.last_order_no === orderNo &&
-          task.state === "Completed",
-      );
-      if (!paid && dismissal.status === "rejected") {
+      const freshTasks = tasksRefreshed ? get().tasks : [];
+      const targetTask = freshTasks.find((task) => task.id === taskId) ?? null;
+      const paid =
+        tasksRefreshed &&
+        targetTask !== null &&
+        targetTask.last_order_no === orderNo &&
+        targetTask.state === "Completed";
+
+      if (paid) {
+        if (get().lastPostPayOutcome?.order_no === orderNo) {
+          set({ lastPostPayOutcome: null });
+        }
+        get().pushToast("success", "订单已支付，任务已完成");
+        return;
+      }
+
+      if (dismissal.status === "rejected") {
         get().pushToast("error", `解除锁单失败: ${formatIpcError(dismissal.reason)}`);
         return;
       }
-      if (get().lastPostPayOutcome?.order_no === orderNo) {
-        set({ lastPostPayOutcome: null });
+
+      const taskConfirmedUnlocked =
+        tasksRefreshed &&
+        targetTask !== null &&
+        isKnownTaskState(targetTask.state) &&
+        targetTask.state !== "LockedPendingPay" &&
+        targetTask.state !== "UnknownResult" &&
+        targetTask.last_order_no !== orderNo;
+
+      const matchingIntents = intentsRefreshed
+        ? get().orderIntents.filter(
+            (intent) =>
+              intent.order_no === orderNo &&
+              (!intent.task_id || intent.task_id === taskId),
+          )
+        : [];
+      const intentConfirmedUnlocked =
+        intentsRefreshed &&
+        matchingIntents.every(
+          (intent) =>
+            isKnownOrderIntentStatus(intent.status) &&
+            intent.status !== "ConfirmedOrder" &&
+            intent.status !== "UnknownResult" &&
+            intent.status !== "ConfirmSent" &&
+            intent.status !== "Queued",
+        );
+
+      if (taskConfirmedUnlocked && intentConfirmedUnlocked) {
+        if (get().lastPostPayOutcome?.order_no === orderNo) {
+          set({ lastPostPayOutcome: null });
+        }
+        get().pushToast(
+          "success",
+          "已确认订单取消，锁单已解除，现在可删除或重新监控",
+        );
+        return;
       }
+
       get().pushToast(
-        "success",
-        paid
-          ? "订单已支付，任务已完成"
-          : "已确认订单取消，锁单已解除，现在可删除或重新监控",
+        "warn",
+        "已提交解除锁单请求，但最新任务或订单状态刷新失败/未确认，当前状态待核对，请点击「刷新订单状态」确认",
       );
     } finally {
       if (epoch === get().sessionEpoch) set({ taskMutationId: null });
@@ -1898,19 +2221,25 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
   dismissPostPayOutcome: () => set({ lastPostPayOutcome: null }),
 
   refreshCdnStatus: async () => {
+    const seq = ++cdnStateSeq;
     try {
       const cdnStatus = await ipcGetCdnStatus();
+      if (seq !== cdnStateSeq) return;
       set({ cdnStatus });
     } catch (error) {
-      get().pushToast("error", `获取 CDN 分流池状态失败: ${formatIpcError(error)}`);
+      if (seq === cdnStateSeq) {
+        get().pushToast("error", `获取 CDN 分流池状态失败: ${formatIpcError(error)}`);
+      }
     }
   },
 
   refreshCdnPool: async () => {
     if (get().cdnBusy) return;
+    cdnStateSeq += 1;
     set({ cdnBusy: true });
     try {
       const cdnStatus = await ipcRefreshCdnPool();
+      cdnStateSeq += 1;
       set({ cdnStatus });
       get().pushToast(
         "success",
@@ -1925,9 +2254,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   setCdnEnabled: async (enabled) => {
     if (get().cdnBusy) return;
+    cdnStateSeq += 1;
     set({ cdnBusy: true });
     try {
       const cdnStatus = await ipcSetCdnEnabled(enabled);
+      cdnStateSeq += 1;
       set({ cdnStatus });
       get().pushToast(
         "info",
@@ -1944,6 +2275,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   discoverCdnNodes: async () => {
     if (get().cdnBusy) return;
+    cdnStateSeq += 1;
     set({ cdnBusy: true });
     try {
       const report = await ipcDiscoverCdnNodes();
@@ -1962,6 +2294,7 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   probeCdnNodes: async () => {
     if (get().cdnBusy) return;
+    cdnStateSeq += 1;
     set({ cdnBusy: true });
     try {
       const report = await ipcProbeCdnNodes();
@@ -1980,9 +2313,11 @@ export const useAppStore = create<AppStoreState>((set, get) => ({
 
   resetCdnBreakers: async () => {
     if (get().cdnBusy) return;
+    cdnStateSeq += 1;
     set({ cdnBusy: true });
     try {
       const cdnStatus = await ipcResetCdnBreakers();
+      cdnStateSeq += 1;
       set({ cdnStatus });
       get().pushToast("info", "已重置全部 CDN 节点熔断冷却状态");
     } catch (error) {

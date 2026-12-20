@@ -28,7 +28,10 @@ import { SEAT_META, SEAT_TYPE_ORDER } from "../lib/seatMap";
 import {
   TRAIN_TYPE_OPTIONS,
   cn,
+  diagnoseWaitlistSelection,
   isBeyondPresaleWindow,
+  parseStrictOptionalInt,
+  parseStrictRequiredInt,
   todayCstDate,
   trainRouteLabel,
 } from "../lib/utils";
@@ -160,13 +163,13 @@ export function CreateTaskModal() {
   const [waitlistCoord, setWaitlistCoord] =
     useState<NormalWaitlistCoordination>("NormalFirstFallbackWaitlist");
   const [maxPrepayStr, setMaxPrepayStr] = useState<string>("");
-  const [waitlistDeadlineMins, setWaitlistDeadlineMins] = useState<number>(120);
+  const [waitlistDeadlineStr, setWaitlistDeadlineStr] = useState<string>("120");
   const [acceptNewTrain, setAcceptNewTrain] = useState<boolean>(false);
   const [watchNewTrains, setWatchNewTrains] = useState<boolean>(false);
   const [autoEnrollNewTrains, setAutoEnrollNewTrains] = useState<boolean>(true);
 
   const [rejectNoSeat, setRejectNoSeat] = useState<boolean>(true);
-  const [pollIntervalMs, setPollIntervalMs] = useState<number>(1200);
+  const [pollIntervalStr, setPollIntervalStr] = useState<string>("1200");
   const [saleStartEnabled, setSaleStartEnabled] = useState<boolean>(false);
   const [saleStartLocal, setSaleStartLocal] = useState<string>("");
   const [autoFilledSaleStart, setAutoFilledSaleStart] =
@@ -176,7 +179,8 @@ export function CreateTaskModal() {
 
   // Advanced Settings (Collapsed by default)
   const [partialEnabled, setPartialEnabled] = useState<boolean>(false);
-  const [partialMinPassengers, setPartialMinPassengers] = useState<number>(1);
+  const [partialMinPassengersStr, setPartialMinPassengersStr] =
+    useState<string>("1");
   const [selectedGroupId, setSelectedGroupId] = useState<string>("");
   const [newGroupName, setNewGroupName] = useState<string>("");
 
@@ -410,6 +414,19 @@ export function CreateTaskModal() {
     return { boardingIdx, alightingIdx, suggestions };
   }, [discoveredStops, firstSelectedTrain, firstSelectedKey, stopsForTrainKey]);
 
+  const waitlistDiagnosis = useMemo(
+    () =>
+      diagnoseWaitlistSelection(
+        Object.values(selectedTrains),
+        selectedSeats,
+        {
+          rejectNoSeat,
+          isReferenceData: Boolean(referenceSourceDate),
+        },
+      ),
+    [selectedTrains, selectedSeats, rejectNoSeat, referenceSourceDate],
+  );
+
   if (!open) return null;
 
   const pairs = new Set(selectedEntries.map(([, train]) =>
@@ -461,8 +478,16 @@ export function CreateTaskModal() {
   }
 
   function handleAddExtension() {
-    const rawCost = extCostStr.trim();
-    const parsedCost = rawCost ? Number.parseInt(rawCost, 10) : null;
+    const parsed = parseStrictOptionalInt(extCostStr, {
+      min: 0,
+      max: 100_000,
+      label: "买长乘短加价",
+    });
+    if (!parsed.ok) {
+      setFormError(parsed.error ?? "买长乘短加价格式无效");
+      return;
+    }
+    setFormError(null);
     setExtensions((prev) => [
       ...prev,
       {
@@ -470,10 +495,7 @@ export function CreateTaskModal() {
         from_station_name: extFrom.name,
         to_station: extTo.telecode,
         to_station_name: extTo.name,
-        extra_cost_yuan:
-          parsedCost !== null && Number.isFinite(parsedCost)
-            ? Math.max(0, parsedCost)
-            : null,
+        extra_cost_yuan: parsed.value,
         boarding_date_offset_days: extOffset,
       },
     ]);
@@ -583,10 +605,16 @@ export function CreateTaskModal() {
       }
     }
 
-    const effectivePollMs =
-      Number.isFinite(pollIntervalMs) && pollIntervalMs >= 200
-        ? pollIntervalMs
-        : 1200;
+    const parsedPoll = parseStrictRequiredInt(pollIntervalStr, {
+      min: 200,
+      max: 60_000,
+      label: "刷票间隔（毫秒）",
+    });
+    if (!parsedPoll.ok || parsedPoll.value === null) {
+      setFormError(parsedPoll.error ?? "请输入有效的刷票间隔（200–60000 毫秒）");
+      return;
+    }
+    const effectivePollMs = parsedPoll.value;
 
     let saleStartAtMs: number | null = null;
     if (saleStartEnabled) {
@@ -601,12 +629,59 @@ export function CreateTaskModal() {
       saleStartAtMs = parsedSaleStartMs;
     }
 
-    const parsedPrepay = maxPrepayStr.trim()
-      ? Number.parseInt(maxPrepayStr.trim(), 10)
-      : null;
-    const parsedMultiMax = multiMaxExtraStr.trim()
-      ? Number.parseInt(multiMaxExtraStr.trim(), 10)
-      : null;
+    let maxPrepayYuan: number | null = null;
+    let waitlistDeadlineMins = 120;
+    if (waitlistEnabled) {
+      const parsedPrepay = parseStrictOptionalInt(maxPrepayStr, {
+        min: 0,
+        max: 100_000,
+        label: "候补预付款上限",
+      });
+      if (!parsedPrepay.ok) {
+        setFormError(parsedPrepay.error ?? "候补预付款上限格式无效");
+        return;
+      }
+      maxPrepayYuan = parsedPrepay.value;
+
+      const parsedDeadline = parseStrictRequiredInt(waitlistDeadlineStr, {
+        min: 20,
+        max: 1440,
+        label: "候补截止兑现时间",
+      });
+      if (!parsedDeadline.ok || parsedDeadline.value === null) {
+        setFormError(parsedDeadline.error ?? "候补截止兑现时间需在 20–1440 分钟之间");
+        return;
+      }
+      waitlistDeadlineMins = parsedDeadline.value;
+    }
+
+    let multiMaxExtraYuan: number | null = null;
+    if (multiStationEnabled) {
+      const parsedMultiMax = parseStrictOptionalInt(multiMaxExtraStr, {
+        min: 0,
+        max: 100_000,
+        label: "买长乘短最大加价上限",
+      });
+      if (!parsedMultiMax.ok) {
+        setFormError(parsedMultiMax.error ?? "买长乘短最大加价上限格式无效");
+        return;
+      }
+      multiMaxExtraYuan = parsedMultiMax.value;
+    }
+
+    let partialMinPassengers = 1;
+    if (partialEnabled) {
+      const parsedMinP = parseStrictRequiredInt(partialMinPassengersStr, {
+        min: 1,
+        max: MAX_PASSENGERS,
+        label: "部分提交最少人数",
+      });
+      if (!parsedMinP.ok || parsedMinP.value === null) {
+        setFormError(parsedMinP.error ?? `部分提交最少人数需在 1–${MAX_PASSENGERS} 之间`);
+        return;
+      }
+      partialMinPassengers = Math.min(selectedPassengers.length, parsedMinP.value);
+    }
 
     const routes = new Map<string, TrainRoute>();
     for (const [, train] of selectedEntries) {
@@ -655,35 +730,18 @@ export function CreateTaskModal() {
         waitlist: {
           enabled: waitlistEnabled,
           coordination: waitlistCoord,
-          max_prepay_yuan:
-            parsedPrepay !== null && Number.isFinite(parsedPrepay)
-              ? Math.max(0, parsedPrepay)
-              : null,
-          deadline_minutes_before_departure: Math.max(
-            20,
-            Math.min(
-              1440,
-              Number.isFinite(waitlistDeadlineMins)
-                ? waitlistDeadlineMins
-                : 120,
-            ),
-          ),
+          max_prepay_yuan: maxPrepayYuan,
+          deadline_minutes_before_departure: waitlistDeadlineMins,
           accept_new_train: acceptNewTrain,
         },
         multi_station: {
           enabled: multiStationEnabled,
-          max_extra_cost_yuan:
-            parsedMultiMax !== null && Number.isFinite(parsedMultiMax)
-              ? Math.max(0, parsedMultiMax)
-              : null,
+          max_extra_cost_yuan: multiMaxExtraYuan,
           extensions: multiStationEnabled ? extensions : [],
         },
         partial_submit: {
           enabled: partialEnabled,
-          min_passengers: Math.max(
-            1,
-            Math.min(selectedPassengers.length, partialMinPassengers),
-          ),
+          min_passengers: partialMinPassengers,
         },
       };
 
@@ -1226,11 +1284,12 @@ export function CreateTaskModal() {
                 <div className="flex items-center gap-1.5">
                   <span className="text-muted-foreground">预付款上限(元)</span>
                   <Input
-                    type="number"
-                    min={0}
+                    type="text"
+                    inputMode="numeric"
                     value={maxPrepayStr}
                     placeholder="不限"
                     onChange={(e) => setMaxPrepayStr(e.target.value)}
+                    aria-label="候补预付款上限"
                     className="h-6.5 w-20 px-2 font-mono text-[11px] tabular-nums"
                   />
                 </div>
@@ -1246,12 +1305,12 @@ export function CreateTaskModal() {
                 <span className="text-muted-foreground">截止兑现时间</span>
                 <div className="inline-flex items-center gap-1">
                   {WAITLIST_DEADLINE_PRESETS.map((preset) => {
-                    const active = waitlistDeadlineMins === preset.mins;
+                    const active = waitlistDeadlineStr.trim() === String(preset.mins);
                     return (
                       <button
                         key={preset.mins}
                         type="button"
-                        onClick={() => setWaitlistDeadlineMins(preset.mins)}
+                        onClick={() => setWaitlistDeadlineStr(String(preset.mins))}
                         className={cn(
                           "rounded px-1.5 py-0.5 text-[10.5px] font-medium transition-colors cursor-pointer",
                           active
@@ -1266,24 +1325,10 @@ export function CreateTaskModal() {
                 </div>
                 <div className="inline-flex items-center gap-1 ml-auto">
                   <Input
-                    type="number"
-                    min={20}
-                    max={1440}
-                    value={String(waitlistDeadlineMins)}
-                    onChange={(e) => {
-                      const n = Number.parseInt(e.target.value, 10);
-                      if (Number.isFinite(n)) {
-                        setWaitlistDeadlineMins(n);
-                      }
-                    }}
-                    onBlur={() =>
-                      setWaitlistDeadlineMins((prev) =>
-                        Math.max(
-                          20,
-                          Math.min(1440, Number.isFinite(prev) ? prev : 120),
-                        ),
-                      )
-                    }
+                    type="text"
+                    inputMode="numeric"
+                    value={waitlistDeadlineStr}
+                    onChange={(e) => setWaitlistDeadlineStr(e.target.value)}
                     aria-label="截止兑现时间（分钟）"
                     className="h-6.5 w-16 px-2 text-center font-mono text-[11px] tabular-nums"
                   />
@@ -1293,10 +1338,24 @@ export function CreateTaskModal() {
                 </div>
               </div>
 
+              {waitlistDiagnosis.totalChecked > 0 &&
+              waitlistDiagnosis.eligibleCount === 0 ? (
+                <div
+                  role="status"
+                  className="flex items-start gap-1.5 rounded bg-amber-500/12 px-2 py-1.5 text-[10.5px] leading-relaxed text-amber-900 ring-1 ring-inset ring-amber-500/30 dark:bg-amber-500/15 dark:text-amber-200"
+                >
+                  <AlertTriangle className="mt-0.5 h-3 w-3 shrink-0 text-amber-600 dark:text-amber-400" />
+                  <span>
+                    当前所选车次/席别暂不满足 12306 候补条件，启动后会继续余票监控，待满足条件时自动转候补：
+                    {waitlistDiagnosis.blockers.slice(0, 3).join("；")}
+                  </span>
+                </div>
+              ) : null}
+
               <div className="flex items-start gap-1.5 rounded bg-sky-500/[0.06] px-2 py-1.5 text-[10.5px] leading-relaxed text-sky-800 dark:bg-sky-500/10 dark:text-sky-200">
                 <Info className="mt-0.5 h-3 w-3 shrink-0 text-sky-600 dark:text-sky-400" />
                 <span>
-                  自动将本任务内所有可选日期、车次与席别打包为单笔官方候补（最多
+                  自动将本任务内满足 12306 候补资格（开放候补且席别未被限流）的日期、车次与席别打包为单笔官方候补（最多
                   60 组合 / 3 个日期）；开启「接受新增列车」可享加开临客优先配售。
                 </span>
               </div>
@@ -1308,12 +1367,12 @@ export function CreateTaskModal() {
             <span className="text-[11px] text-muted-foreground">刷票频率</span>
             <div className="inline-flex h-7 items-center rounded-md border border-border bg-card p-0.5">
               {POLL_PRESETS.map((preset) => {
-                const active = pollIntervalMs === preset.ms;
+                const active = pollIntervalStr.trim() === String(preset.ms);
                 return (
                   <button
                     key={preset.ms}
                     type="button"
-                    onClick={() => setPollIntervalMs(preset.ms)}
+                    onClick={() => setPollIntervalStr(String(preset.ms))}
                     className={cn(
                       "h-5.5 rounded px-2 text-[11px] font-medium transition-colors cursor-pointer",
                       active
@@ -1327,14 +1386,10 @@ export function CreateTaskModal() {
               })}
             </div>
             <Input
-              type="number"
-              min={200}
-              step={100}
-              value={String(pollIntervalMs)}
-              onChange={(e) => {
-                const n = Number.parseInt(e.target.value, 10);
-                if (Number.isFinite(n)) setPollIntervalMs(n);
-              }}
+              type="text"
+              inputMode="numeric"
+              value={pollIntervalStr}
+              onChange={(e) => setPollIntervalStr(e.target.value)}
               className="h-7 w-20 px-2 font-mono text-[11px] tabular-nums"
               aria-label="自定义刷票间隔毫秒"
             />
@@ -1422,18 +1477,11 @@ export function CreateTaskModal() {
                 <div className="flex items-center gap-1.5 text-[11px]">
                   <span className="text-muted-foreground">最少提交人数</span>
                   <Input
-                    type="number"
-                    min={1}
-                    max={MAX_PASSENGERS}
-                    value={String(partialMinPassengers)}
-                    onChange={(e) => {
-                      const n = Number.parseInt(e.target.value, 10);
-                      setPartialMinPassengers(
-                        Number.isFinite(n)
-                          ? Math.max(1, Math.min(MAX_PASSENGERS, n))
-                          : 1,
-                      );
-                    }}
+                    type="text"
+                    inputMode="numeric"
+                    value={partialMinPassengersStr}
+                    onChange={(e) => setPartialMinPassengersStr(e.target.value)}
+                    aria-label="部分提交最少人数"
                     className="h-6.5 w-14 text-center font-mono text-[11px]"
                   />
                 </div>
@@ -1491,12 +1539,12 @@ export function CreateTaskModal() {
                   <div className="flex items-center gap-1.5 text-[11px]">
                     <span className="text-muted-foreground">最大加价上限(元)</span>
                     <Input
-                      type="number"
-                      min={0}
-                      step={10}
+                      type="text"
+                      inputMode="numeric"
                       value={multiMaxExtraStr}
                       placeholder="不限"
                       onChange={(e) => setMultiMaxExtraStr(e.target.value)}
+                      aria-label="买长乘短最大加价上限"
                       className="h-6.5 w-18 px-2 font-mono text-[11px]"
                     />
                   </div>
@@ -1624,10 +1672,11 @@ export function CreateTaskModal() {
                     <div className="flex items-center gap-1 text-[10.5px]">
                       <span className="text-muted-foreground">加价</span>
                       <Input
-                        type="number"
-                        min={0}
+                        type="text"
+                        inputMode="numeric"
                         value={extCostStr}
                         onChange={(e) => setExtCostStr(e.target.value)}
+                        aria-label="买长乘短加价"
                         className="h-6 w-14 px-1.5 font-mono text-[10.5px]"
                       />
                     </div>

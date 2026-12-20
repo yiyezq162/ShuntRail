@@ -9,6 +9,7 @@ mod platform;
 mod probe;
 mod probe_types;
 mod strategy_commands;
+mod update_commands;
 
 use serde::{Serialize, Serializer};
 use tauri::Manager;
@@ -99,6 +100,8 @@ fn bindings_builder() -> tauri_specta::Builder<tauri::Wry> {
             payment_commands::focus_pay_window,
             payment_commands::verify_post_pay_order,
             payment_commands::dismiss_cancelled_order,
+            update_commands::check_app_update,
+            update_commands::download_and_install_update,
         ])
         .typ::<core_model::SeatType>()
         .typ::<core_model::EngineEvent>()
@@ -226,6 +229,10 @@ mod tests {
             "export type CdnPoolStatus",
             r#""Stage2Submitted""#,
             "startAutoPayForOrder:",
+            "checkAppUpdate:",
+            "downloadAndInstallUpdate:",
+            "export type AppUpdateInfo",
+            "export type AppUpdateProgress",
         ] {
             assert!(
                 generated.contains(declaration),

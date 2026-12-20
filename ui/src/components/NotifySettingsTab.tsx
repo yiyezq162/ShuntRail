@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Bell,
   CheckCircle2,
@@ -18,7 +18,7 @@ import type {
   WeChatPushProvider,
   WebhookProvider,
 } from "../bindings";
-import { cn } from "../lib/utils";
+import { cn, parseStrictRequiredInt } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
@@ -75,9 +75,30 @@ export function NotifySettingsTab() {
   const [draft, setDraft] = useState<NotifySettings_Serialize>(
     notifySettings ?? DEFAULT_NOTIFY_DRAFT,
   );
+  const [dedupWindowStr, setDedupWindowStr] = useState<string>(() =>
+    String((notifySettings ?? DEFAULT_NOTIFY_DRAFT).dedup_window_secs),
+  );
+  const [timeoutSecsStr, setTimeoutSecsStr] = useState<string>(() =>
+    String((notifySettings ?? DEFAULT_NOTIFY_DRAFT).timeout_secs),
+  );
+  const [smtpPortStr, setSmtpPortStr] = useState<string>(() =>
+    String((notifySettings ?? DEFAULT_NOTIFY_DRAFT).smtp.port),
+  );
+  const [formError, setFormError] = useState<string | null>(null);
+  const [draftDirty, setDraftDirty] = useState<boolean>(false);
+  const draftDirtyRef = useRef<boolean>(false);
+  draftDirtyRef.current = draftDirty;
+
+  const updateDraft = (
+    updater: (prev: NotifySettings_Serialize) => NotifySettings_Serialize,
+  ) => {
+    setDraftDirty(true);
+    draftDirtyRef.current = true;
+    setDraft(updater);
+  };
 
   useEffect(() => {
-    if (notifySettings) {
+    if (notifySettings && !draftDirtyRef.current) {
       setDraft({
         ...notifySettings,
         bark: { ...notifySettings.bark, device_key: "" },
@@ -85,20 +106,74 @@ export function NotifySettingsTab() {
         wechat_push: { ...notifySettings.wechat_push, token: "" },
         smtp: { ...notifySettings.smtp, password: "" },
       });
+      setDedupWindowStr(String(notifySettings.dedup_window_secs));
+      setTimeoutSecsStr(String(notifySettings.timeout_secs));
+      setSmtpPortStr(String(notifySettings.smtp.port));
+      setFormError(null);
     }
   }, [notifySettings]);
 
+  function buildValidatedDraft(): NotifySettings_Serialize | null {
+    const parsedDedup = parseStrictRequiredInt(dedupWindowStr, {
+      min: 0,
+      max: 86_400,
+      label: "通知去重窗口秒数",
+    });
+    if (!parsedDedup.ok || parsedDedup.value === null) {
+      setFormError(parsedDedup.error ?? "通知去重窗口秒数格式无效");
+      return null;
+    }
+    const parsedTimeout = parseStrictRequiredInt(timeoutSecsStr, {
+      min: 1,
+      max: 120,
+      label: "通知通道超时秒数",
+    });
+    if (!parsedTimeout.ok || parsedTimeout.value === null) {
+      setFormError(parsedTimeout.error ?? "通知通道超时秒数格式无效");
+      return null;
+    }
+    const parsedPort = parseStrictRequiredInt(smtpPortStr, {
+      min: 1,
+      max: 65_535,
+      label: "SMTP 端口",
+    });
+    if (!parsedPort.ok || parsedPort.value === null) {
+      setFormError(parsedPort.error ?? "SMTP 端口需在 1–65535 之间");
+      return null;
+    }
+    setFormError(null);
+    return {
+      ...draft,
+      dedup_window_secs: parsedDedup.value,
+      timeout_secs: parsedTimeout.value,
+      smtp: {
+        ...draft.smtp,
+        port: parsedPort.value,
+      },
+    };
+  }
+
   async function handleSave() {
-    const ok = await saveNotifySettings(draft);
+    const validated = buildValidatedDraft();
+    if (!validated) return;
+    const ok = await saveNotifySettings(validated);
     if (ok) {
+      setDraftDirty(false);
+      draftDirtyRef.current = false;
       setDraft((prev) => ({
-        ...prev,
+        ...validated,
         bark: { ...prev.bark, device_key: "" },
         webhook: { ...prev.webhook, url: "" },
         wechat_push: { ...prev.wechat_push, token: "" },
         smtp: { ...prev.smtp, password: "" },
       }));
     }
+  }
+
+  async function handleTest() {
+    const validated = buildValidatedDraft();
+    if (!validated) return;
+    await testNotifyChannels(validated);
   }
 
   const savedPlaceholder = "已安全保存于系统钥匙串（留空保存将保留原值）";
@@ -117,14 +192,14 @@ export function NotifySettingsTab() {
           <Switch
             checked={draft.sound_enabled}
             onCheckedChange={(sound_enabled) =>
-              setDraft((prev) => ({ ...prev, sound_enabled }))
+              updateDraft((prev) => ({ ...prev, sound_enabled }))
             }
             label="系统提示音"
           />
           <Switch
             checked={draft.os_native_enabled}
             onCheckedChange={(os_native_enabled) =>
-              setDraft((prev) => ({ ...prev, os_native_enabled }))
+              updateDraft((prev) => ({ ...prev, os_native_enabled }))
             }
             label="OS 原生通知"
           />
@@ -132,15 +207,14 @@ export function NotifySettingsTab() {
           <div className="flex items-center gap-1 text-[10.5px]">
             <span className="text-muted-foreground">去重窗口(秒)</span>
             <Input
-              type="number"
-              min={0}
-              value={String(draft.dedup_window_secs)}
+              type="text"
+              inputMode="numeric"
+              value={dedupWindowStr}
               onChange={(e) => {
-                const n = Number.parseInt(e.target.value, 10);
-                setDraft((prev) => ({
-                  ...prev,
-                  dedup_window_secs: Number.isFinite(n) ? Math.max(0, n) : 30,
-                }));
+                setDraftDirty(true);
+                draftDirtyRef.current = true;
+                setFormError(null);
+                setDedupWindowStr(e.target.value);
               }}
               className="h-5.5 w-14 px-1.5 font-mono text-[10.5px] tabular-nums"
               aria-label="通知去重窗口秒数"
@@ -150,15 +224,14 @@ export function NotifySettingsTab() {
           <div className="flex items-center gap-1 text-[10.5px]">
             <span className="text-muted-foreground">通道超时(秒)</span>
             <Input
-              type="number"
-              min={1}
-              value={String(draft.timeout_secs)}
+              type="text"
+              inputMode="numeric"
+              value={timeoutSecsStr}
               onChange={(e) => {
-                const n = Number.parseInt(e.target.value, 10);
-                setDraft((prev) => ({
-                  ...prev,
-                  timeout_secs: Number.isFinite(n) ? Math.max(1, n) : 5,
-                }));
+                setDraftDirty(true);
+                draftDirtyRef.current = true;
+                setFormError(null);
+                setTimeoutSecsStr(e.target.value);
               }}
               className="h-5.5 w-12 px-1.5 font-mono text-[10.5px] tabular-nums"
               aria-label="通知通道超时秒数"
@@ -170,7 +243,7 @@ export function NotifySettingsTab() {
           <Button
             variant="outline"
             size="xs"
-            onClick={() => void testNotifyChannels(draft)}
+            onClick={() => void handleTest()}
             disabled={!isTauri || notifyTesting}
           >
             {notifyTesting ? (
@@ -192,9 +265,23 @@ export function NotifySettingsTab() {
               <Save className="h-3 w-3" />
             )}
             <span>保存通知配置</span>
+            {draftDirty ? (
+              <span className="rounded bg-white/20 px-1 py-0 text-[9.5px]">
+                未保存
+              </span>
+            ) : null}
           </Button>
         </div>
       </div>
+
+      {formError ? (
+        <div
+          role="alert"
+          className="rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-700 dark:text-rose-300"
+        >
+          {formError}
+        </div>
+      ) : null}
 
       {/* Channels + Dispatch Report */}
       <div className="flex flex-col gap-2.5">
@@ -227,7 +314,7 @@ export function NotifySettingsTab() {
               <Switch
                 checked={draft.bark.enabled}
                 onCheckedChange={(enabled) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     bark: { ...prev.bark, enabled },
                   }))
@@ -239,7 +326,7 @@ export function NotifySettingsTab() {
               <Input
                 value={draft.bark.server_url}
                 onChange={(e) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     bark: { ...prev.bark, server_url: e.target.value },
                   }))
@@ -252,7 +339,7 @@ export function NotifySettingsTab() {
                 type="password"
                 value={draft.bark.device_key}
                 onChange={(e) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     bark: { ...prev.bark, device_key: e.target.value },
                   }))
@@ -268,7 +355,7 @@ export function NotifySettingsTab() {
               <Input
                 value={draft.bark.group}
                 onChange={(e) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     bark: { ...prev.bark, group: e.target.value },
                   }))
@@ -280,7 +367,7 @@ export function NotifySettingsTab() {
               <Input
                 value={draft.bark.sound ?? ""}
                 onChange={(e) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     bark: {
                       ...prev.bark,
@@ -323,7 +410,7 @@ export function NotifySettingsTab() {
               <Switch
                 checked={draft.webhook.enabled}
                 onCheckedChange={(enabled) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     webhook: { ...prev.webhook, enabled },
                   }))
@@ -335,7 +422,7 @@ export function NotifySettingsTab() {
               <select
                 value={draft.webhook.provider}
                 onChange={(e) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     webhook: {
                       ...prev.webhook,
@@ -353,7 +440,7 @@ export function NotifySettingsTab() {
                 type="password"
                 value={draft.webhook.url}
                 onChange={(e) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     webhook: { ...prev.webhook, url: e.target.value },
                   }))
@@ -397,7 +484,7 @@ export function NotifySettingsTab() {
               <Switch
                 checked={draft.wechat_push.enabled}
                 onCheckedChange={(enabled) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     wechat_push: { ...prev.wechat_push, enabled },
                   }))
@@ -409,7 +496,7 @@ export function NotifySettingsTab() {
               <select
                 value={draft.wechat_push.provider}
                 onChange={(e) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     wechat_push: {
                       ...prev.wechat_push,
@@ -427,7 +514,7 @@ export function NotifySettingsTab() {
                 type="password"
                 value={draft.wechat_push.token}
                 onChange={(e) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     wechat_push: { ...prev.wechat_push, token: e.target.value },
                   }))
@@ -472,7 +559,7 @@ export function NotifySettingsTab() {
                 <Switch
                   checked={draft.smtp.use_tls}
                   onCheckedChange={(use_tls) =>
-                    setDraft((prev) => ({
+                    updateDraft((prev) => ({
                       ...prev,
                       smtp: { ...prev.smtp, use_tls },
                     }))
@@ -482,7 +569,7 @@ export function NotifySettingsTab() {
                 <Switch
                   checked={draft.smtp.enabled}
                   onCheckedChange={(enabled) =>
-                    setDraft((prev) => ({
+                    updateDraft((prev) => ({
                       ...prev,
                       smtp: { ...prev.smtp, enabled },
                     }))
@@ -495,7 +582,7 @@ export function NotifySettingsTab() {
               <Input
                 value={draft.smtp.host}
                 onChange={(e) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     smtp: { ...prev.smtp, host: e.target.value },
                   }))
@@ -505,15 +592,14 @@ export function NotifySettingsTab() {
                 aria-label="SMTP 主机"
               />
               <Input
-                type="number"
-                min={1}
-                value={String(draft.smtp.port)}
+                type="text"
+                inputMode="numeric"
+                value={smtpPortStr}
                 onChange={(e) => {
-                  const p = Number.parseInt(e.target.value, 10);
-                  setDraft((prev) => ({
-                    ...prev,
-                    smtp: { ...prev.smtp, port: Number.isFinite(p) ? p : 465 },
-                  }));
+                  setDraftDirty(true);
+                  draftDirtyRef.current = true;
+                  setFormError(null);
+                  setSmtpPortStr(e.target.value);
                 }}
                 placeholder="端口"
                 className="h-6 text-[10.5px] font-mono tabular-nums"
@@ -522,7 +608,7 @@ export function NotifySettingsTab() {
               <Input
                 value={draft.smtp.username}
                 onChange={(e) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     smtp: { ...prev.smtp, username: e.target.value },
                   }))
@@ -535,7 +621,7 @@ export function NotifySettingsTab() {
                 type="password"
                 value={draft.smtp.password}
                 onChange={(e) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     smtp: { ...prev.smtp, password: e.target.value },
                   }))
@@ -551,7 +637,7 @@ export function NotifySettingsTab() {
               <Input
                 value={draft.smtp.from}
                 onChange={(e) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     smtp: { ...prev.smtp, from: e.target.value },
                   }))
@@ -563,7 +649,7 @@ export function NotifySettingsTab() {
               <Input
                 value={draft.smtp.to}
                 onChange={(e) =>
-                  setDraft((prev) => ({
+                  updateDraft((prev) => ({
                     ...prev,
                     smtp: { ...prev.smtp, to: e.target.value },
                   }))

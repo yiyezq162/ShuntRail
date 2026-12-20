@@ -46,9 +46,18 @@
     let documentLocation = location.href;
     const invoked = new Set();
     const filled = [];
-    const visible = (node) => node && node.isConnected && !node.disabled
-        && node.getAttribute("aria-disabled") !== "true"
-        && node.getClientRects().length > 0 && getComputedStyle(node).visibility !== "hidden";
+    const visible = (node) => {
+        if (!node || !node.isConnected || node.disabled || node.getAttribute("aria-disabled") === "true") {
+            return false;
+        }
+        if (node.getClientRects().length === 0) return false;
+        for (let current = node; current && current.nodeType === 1; current = current.parentElement) {
+            if (current.hidden || current.getAttribute("aria-hidden") === "true") return false;
+            const style = getComputedStyle(current);
+            if (style.display === "none" || style.visibility === "hidden") return false;
+        }
+        return true;
+    };
     const label = (node) => (node.getAttribute("aria-label") || node.value || node.innerText || "").trim();
     const visibleNodes = (selector, root = document) => [...root.querySelectorAll(selector)].filter(visible);
     const unique = (nodes) => nodes.length === 1 ? nodes[0] : null;
@@ -98,13 +107,51 @@
         for (const node of nodes) {
             const text = node.textContent.trim();
             if (!text) continue;
-            const match = /^(?:支付\s*)?(?:[¥￥]\s*)?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?(?:\s*元)?$/.exec(text);
+            const match = /^(?:(?:支付|实付|应付)\s*)?(?:(?:¥|￥|RMB|CNY)\s*)?(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d{1,2}))?(?:\s*元)?$/i.exec(text);
             if (!match) return null;
             const fen = Number(match[1].replaceAll(",", "")) * 100 + Number((match[2] || "").padEnd(2, "0"));
             if (!Number.isSafeInteger(fen)) return null;
             amounts.add(fen);
         }
         return amounts.size === 1 ? [...amounts][0] / 100 : null;
+    }
+
+    const ORDER_CONTAINER_SELECTOR = '[data-order-no],[data-sequence],section,article,header,.order-area,.order-detail,.order-summary,.order-info,.order-box,tr,li';
+    const ORDER_TOKEN_RE = /\b[A-Za-z]{1,4}\d{6,}\b/g;
+
+    function containerMatchesOrder(container, targetOrder) {
+        if (!container || !targetOrder) return false;
+        const explicitOrder = (container.getAttribute("data-order-no") || container.getAttribute("data-sequence") || "").trim();
+        if (explicitOrder) return explicitOrder === targetOrder;
+        const text = (container.innerText || container.textContent || "").trim();
+        if (!text) return false;
+        const tokens = [...new Set(text.match(ORDER_TOKEN_RE) || [])];
+        return tokens.length === 1 && tokens[0] === targetOrder;
+    }
+
+    function resolveCashierAmountNodes(form) {
+        if (fixtureCashier) {
+            return visibleNodes(SELECTORS.fixture.amount, form);
+        }
+        // Priority 1: strictly scope amount scanning to the target payment form.
+        const formAmountNodes = visibleNodes(SELECTORS.amount, form);
+        if (formAmountNodes.length > 0) {
+            return formAmountNodes;
+        }
+        // Priority 2: only when target form has no visible amount node, allow an explicitly
+        // order-associated region outside any form, never merging unrelated page amounts.
+        const targetOrder = typeof orderNo === "string" ? orderNo.trim() : "";
+        if (!targetOrder) return [];
+        const associated = [];
+        for (const node of visibleNodes(SELECTORS.amount)) {
+            if (node.closest("form")) continue;
+            const container = node.closest(ORDER_CONTAINER_SELECTOR);
+            if (!container || container.querySelector("form")) continue;
+            if (containerMatchesOrder(container, targetOrder)) {
+                associated.push(node);
+            }
+        }
+        return associated;
     }
 
     function radioMethod(node) {
@@ -157,8 +204,7 @@
                 candidates.push({ stage: "stage1_account", form, account, passwords, next });
                 continue;
             }
-            const amountNodes = fixtureCashier ? visibleNodes(SELECTORS.fixture.amount, form)
-                : [...new Set([...visibleNodes(SELECTORS.amount, form), ...visibleNodes(SELECTORS.amount)])];
+            const amountNodes = resolveCashierAmountNodes(form);
             const options = visibleNodes(SELECTORS.methods, form).flatMap(node => {
                 const method = radioMethod(node);
                 return method ? [[method, node]] : [];

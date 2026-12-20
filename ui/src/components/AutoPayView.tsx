@@ -20,7 +20,6 @@ import {
   Loader2,
   Pencil,
   Play,
-  Plus,
   RefreshCw,
   Save,
   ShieldCheck,
@@ -33,7 +32,10 @@ import {
   formatMonthDayTime,
   formatPostPayStatusZh,
   getPayPhaseMeta,
+  isKnownPayPhase,
   isPayPhaseActive,
+  parseStrictOptionalDecimal,
+  parseStrictRequiredInt,
 } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { Badge } from "./ui/badge";
@@ -147,12 +149,36 @@ export function AutoPayView() {
   const [draft, setDraft] = useState<AutoPaySettings_Serialize>(
     autoPaySettings ?? DEFAULT_AUTOPAY_DRAFT,
   );
+  const [maxSingleStr, setMaxSingleStr] = useState<string>(() =>
+    autoPaySettings?.max_single_amount_yuan !== null &&
+    autoPaySettings?.max_single_amount_yuan !== undefined
+      ? String(autoPaySettings.max_single_amount_yuan)
+      : autoPaySettings
+        ? ""
+        : String(DEFAULT_AUTOPAY_DRAFT.max_single_amount_yuan ?? ""),
+  );
+  const [maxTaskTotalStr, setMaxTaskTotalStr] = useState<string>(() =>
+    autoPaySettings?.max_task_total_yuan !== null &&
+    autoPaySettings?.max_task_total_yuan !== undefined
+      ? String(autoPaySettings.max_task_total_yuan)
+      : autoPaySettings
+        ? ""
+        : String(DEFAULT_AUTOPAY_DRAFT.max_task_total_yuan ?? ""),
+  );
+  const [selectorTimeoutStr, setSelectorTimeoutStr] = useState<string>(() =>
+    String(
+      (autoPaySettings ?? DEFAULT_AUTOPAY_DRAFT).selector_timeout_secs,
+    ),
+  );
+  const [settingsError, setSettingsError] = useState<string | null>(null);
   const [methodEntries, setMethodEntries] = useState<PaymentMethodEntry[]>(() =>
     buildMethodEntries(
       (autoPaySettings ?? DEFAULT_AUTOPAY_DRAFT).allowed_payment_methods,
     ),
   );
-  const [customMethodInput, setCustomMethodInput] = useState<string>("");
+  const [draftDirty, setDraftDirty] = useState<boolean>(false);
+  const draftDirtyRef = useRef<boolean>(false);
+  draftDirtyRef.current = draftDirty;
   const rowRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const dragStartYRef = useRef<number>(0);
   const dragOffsetRef = useRef<number>(0);
@@ -166,6 +192,25 @@ export function AutoPayView() {
 
   const didLazyLoadCredsRef = useRef(false);
 
+  const syncDraftFromSettings = (settings: AutoPaySettings_Serialize) => {
+    setDraft(settings);
+    setMaxSingleStr(
+      settings.max_single_amount_yuan !== null
+        ? String(settings.max_single_amount_yuan)
+        : "",
+    );
+    setMaxTaskTotalStr(
+      settings.max_task_total_yuan !== null
+        ? String(settings.max_task_total_yuan)
+        : "",
+    );
+    setSelectorTimeoutStr(String(settings.selector_timeout_secs));
+    setMethodEntries(buildMethodEntries(settings.allowed_payment_methods));
+    setSettingsError(null);
+    setDraftDirty(false);
+    draftDirtyRef.current = false;
+  };
+
   useEffect(() => {
     if (
       isTauri &&
@@ -178,19 +223,17 @@ export function AutoPayView() {
   }, [isTauri, payCredentialsStatus, refreshPayCredentialsStatus]);
 
   useEffect(() => {
-    if (autoPaySettings) {
-      setDraft(autoPaySettings);
-      setMethodEntries(
-        buildMethodEntries(autoPaySettings.allowed_payment_methods),
-      );
+    if (autoPaySettings && !draftDirtyRef.current) {
+      syncDraftFromSettings(autoPaySettings);
     }
   }, [autoPaySettings]);
 
   const hasSavedCreds = Boolean(
-    payCredentialsStatus?.has_account && payCredentialsStatus?.has_pay_password,
+    payCredentialsStatus?.has_account === true &&
+      payCredentialsStatus?.has_pay_password === true,
   );
-  const warmupDone = Boolean(payWarmupStatus?.completed);
-  const warmupOpen = Boolean(payWarmupStatus?.window_open);
+  const warmupDone = payWarmupStatus?.completed === true;
+  const warmupOpen = payWarmupStatus?.window_open === true;
 
   const enabledMethodCount = useMemo(
     () => methodEntries.filter((item) => item.enabled).length,
@@ -198,7 +241,7 @@ export function AutoPayView() {
   );
 
   const hasUnsavedChanges = useMemo(() => {
-    if (!autoPaySettings) return false;
+    if (!autoPaySettings) return draftDirty;
     const activeMethods = methodEntries
       .filter((item) => item.enabled)
       .map((item) => item.name);
@@ -206,33 +249,96 @@ export function AutoPayView() {
     const methodsChanged =
       activeMethods.length !== savedMethods.length ||
       activeMethods.some((name, idx) => name !== savedMethods[idx]);
+    const savedSingleStr =
+      autoPaySettings.max_single_amount_yuan !== null
+        ? String(autoPaySettings.max_single_amount_yuan)
+        : "";
+    const savedTotalStr =
+      autoPaySettings.max_task_total_yuan !== null
+        ? String(autoPaySettings.max_task_total_yuan)
+        : "";
     return (
+      draftDirty ||
       draft.enabled !== autoPaySettings.enabled ||
       draft.reject_no_seat_pay !== autoPaySettings.reject_no_seat_pay ||
       draft.auto_trigger_on_lock !== autoPaySettings.auto_trigger_on_lock ||
-      draft.max_single_amount_yuan !== autoPaySettings.max_single_amount_yuan ||
-      draft.max_task_total_yuan !== autoPaySettings.max_task_total_yuan ||
-      draft.selector_timeout_secs !== autoPaySettings.selector_timeout_secs ||
+      maxSingleStr !== savedSingleStr ||
+      maxTaskTotalStr !== savedTotalStr ||
+      selectorTimeoutStr !== String(autoPaySettings.selector_timeout_secs) ||
       methodsChanged
     );
-  }, [autoPaySettings, draft, methodEntries]);
+  }, [
+    autoPaySettings,
+    draft,
+    draftDirty,
+    maxSingleStr,
+    maxTaskTotalStr,
+    selectorTimeoutStr,
+    methodEntries,
+  ]);
 
   async function saveSettingsWithPatch(
     patch?: Partial<AutoPaySettings_Serialize>,
   ) {
-    const nextDraft = patch ? { ...draft, ...patch } : draft;
-    if (patch) {
-      setDraft(nextDraft);
+    const parsedSingle = parseStrictOptionalDecimal(maxSingleStr, {
+      min: 0,
+      max: 100_000,
+      label: "单笔上限",
+    });
+    if (!parsedSingle.ok) {
+      setSettingsError(parsedSingle.error ?? "单笔上限格式无效");
+      return;
+    }
+    const parsedTotal = parseStrictOptionalDecimal(maxTaskTotalStr, {
+      min: 0,
+      max: 500_000,
+      label: "任务累计上限",
+    });
+    if (!parsedTotal.ok) {
+      setSettingsError(parsedTotal.error ?? "任务累计上限格式无效");
+      return;
+    }
+    const parsedTimeout = parseStrictRequiredInt(selectorTimeoutStr, {
+      min: 3,
+      max: 300,
+      label: "页面超时秒数",
+    });
+    if (!parsedTimeout.ok || parsedTimeout.value === null) {
+      setSettingsError(parsedTimeout.error ?? "页面超时需在 3–300 秒之间");
+      return;
     }
     const activeMethods = methodEntries
       .filter((item) => item.enabled)
       .map((item) => item.name);
+    const unsupportedMethods = activeMethods.filter(
+      (name) => !PRESET_PAYMENT_METHODS.includes(name),
+    );
+    if (unsupportedMethods.length > 0) {
+      setSettingsError(
+        `包含收银台不支持的付款方式：${unsupportedMethods.join("、")}。当前仅支持：${PRESET_PAYMENT_METHODS.join("、")}，请移除或取消勾选后再保存。`,
+      );
+      return;
+    }
+    if (activeMethods.length === 0) {
+      setSettingsError(
+        `请至少勾选 1 种收银台支持的付款方式（${PRESET_PAYMENT_METHODS.join("、")}）`,
+      );
+      return;
+    }
+    setSettingsError(null);
+    const nextDraft: AutoPaySettings_Serialize = {
+      ...draft,
+      ...(patch ?? {}),
+      max_single_amount_yuan: parsedSingle.value,
+      max_task_total_yuan: parsedTotal.value,
+      selector_timeout_secs: parsedTimeout.value,
+    };
+    setDraft(nextDraft);
+    setDraftDirty(false);
+    draftDirtyRef.current = false;
     await saveAutoPaySettings({
       ...nextDraft,
-      allowed_payment_methods:
-        activeMethods.length > 0
-          ? activeMethods
-          : DEFAULT_AUTOPAY_DRAFT.allowed_payment_methods,
+      allowed_payment_methods: activeMethods,
     });
   }
 
@@ -261,6 +367,7 @@ export function AutoPayView() {
     ) {
       return;
     }
+    setDraftDirty(true);
     setMethodEntries((prev) => {
       const next = [...prev];
       const [moved] = next.splice(fromIdx, 1);
@@ -271,10 +378,24 @@ export function AutoPayView() {
   }
 
   function handleToggleMethod(index: number) {
+    const current = methodEntries[index];
+    if (!current) return;
+    if (current.isCustom && !current.enabled) {
+      setSettingsError(
+        `付款方式「${current.name}」未被收银台支持，当前仅支持：${PRESET_PAYMENT_METHODS.join("、")}`,
+      );
+      return;
+    }
+    setDraftDirty(true);
+    setSettingsError(null);
     setMethodEntries((prev) => {
       const target = prev[index];
       if (!target) return prev;
-      if (target.enabled && prev.filter((m) => m.enabled).length <= 1) {
+      if (
+        !target.isCustom &&
+        target.enabled &&
+        prev.filter((m) => m.enabled && !m.isCustom).length <= 1
+      ) {
         return prev;
       }
       return prev.map((item, idx) =>
@@ -284,30 +405,19 @@ export function AutoPayView() {
   }
 
   function handleRemoveCustomMethod(index: number) {
+    setDraftDirty(true);
+    setSettingsError(null);
     setMethodEntries((prev) => {
       const target = prev[index];
       if (!target || !target.isCustom) return prev;
       const remaining = prev.filter((_, idx) => idx !== index);
       if (remaining.every((m) => !m.enabled) && remaining.length > 0) {
-        remaining[0] = { ...remaining[0]!, enabled: true };
+        const firstSupportedIdx = remaining.findIndex((m) => !m.isCustom);
+        const fallbackIdx = firstSupportedIdx >= 0 ? firstSupportedIdx : 0;
+        remaining[fallbackIdx] = { ...remaining[fallbackIdx]!, enabled: true };
       }
       return remaining;
     });
-  }
-
-  function handleAddCustomMethod() {
-    const trimmed = customMethodInput.trim();
-    if (!trimmed) return;
-    setMethodEntries((prev) => {
-      const existingIndex = prev.findIndex((item) => item.name === trimmed);
-      if (existingIndex >= 0) {
-        return prev.map((item, idx) =>
-          idx === existingIndex ? { ...item, enabled: true } : item,
-        );
-      }
-      return [...prev, { name: trimmed, enabled: true, isCustom: true }];
-    });
-    setCustomMethodInput("");
   }
 
   function handleMethodPointerDown(
@@ -396,7 +506,12 @@ export function AutoPayView() {
     /^\d{6}$/.test(payPasswordInput);
 
   const phaseMeta = getPayPhaseMeta(paySession?.phase ?? "Idle");
-  const isFlowActive = Boolean(paySession && isPayPhaseActive(paySession.phase));
+  const isUnknownPhase = Boolean(
+    paySession && !isKnownPayPhase(paySession.phase),
+  );
+  const isFlowActive = Boolean(
+    paySession && (isPayPhaseActive(paySession.phase) || isUnknownPhase),
+  );
 
   let enabledRank = 0;
 
@@ -659,21 +774,18 @@ export function AutoPayView() {
                   <StepNumber step={3} done={draft.enabled} />
                   <Switch
                     checked={draft.enabled}
-                    onCheckedChange={(enabled) =>
+                    onCheckedChange={(enabled) => {
+                      setDraftDirty(true);
                       setDraft((prev) => ({
                         ...prev,
                         enabled,
-                        auto_trigger_on_lock:
-                          enabled && !prev.enabled
-                            ? true
-                            : prev.auto_trigger_on_lock,
-                      }))
-                    }
+                      }));
+                    }}
                     label="启用本机自动支付"
                   />
                 </div>
                 <p className="text-[11px] text-muted-foreground mt-1 pl-7">
-                  默认关闭 · 修改策略或顺序后请点击右侧保存生效
+                  默认关闭 · 与下方「锁单自动触发」相互独立，修改后请点击右侧保存生效
                 </p>
               </div>
 
@@ -704,16 +816,18 @@ export function AutoPayView() {
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
               <Switch
                 checked={draft.reject_no_seat_pay}
-                onCheckedChange={(reject_no_seat_pay) =>
-                  setDraft((prev) => ({ ...prev, reject_no_seat_pay }))
-                }
+                onCheckedChange={(reject_no_seat_pay) => {
+                  setDraftDirty(true);
+                  setDraft((prev) => ({ ...prev, reject_no_seat_pay }));
+                }}
                 label="无座不支付"
               />
               <Switch
                 checked={draft.auto_trigger_on_lock}
-                onCheckedChange={(auto_trigger_on_lock) =>
-                  setDraft((prev) => ({ ...prev, auto_trigger_on_lock }))
-                }
+                onCheckedChange={(auto_trigger_on_lock) => {
+                  setDraftDirty(true);
+                  setDraft((prev) => ({ ...prev, auto_trigger_on_lock }));
+                }}
                 label="锁单自动触发"
               />
             </div>
@@ -747,22 +861,15 @@ export function AutoPayView() {
                   单笔上限 (元)
                 </span>
                 <Input
-                  type="number"
-                  min={0}
-                  value={
-                    draft.max_single_amount_yuan !== null
-                      ? String(draft.max_single_amount_yuan)
-                      : ""
-                  }
+                  type="text"
+                  inputMode="decimal"
+                  value={maxSingleStr}
                   placeholder="不限"
+                  aria-label="单笔上限 (元)"
                   onChange={(e) => {
-                    const raw = e.target.value.trim();
-                    const n = raw ? Number.parseFloat(raw) : null;
-                    setDraft((prev) => ({
-                      ...prev,
-                      max_single_amount_yuan:
-                        n !== null && Number.isFinite(n) ? Math.max(0, n) : null,
-                    }));
+                    setDraftDirty(true);
+                    setSettingsError(null);
+                    setMaxSingleStr(e.target.value);
                   }}
                   className="h-8 font-mono text-xs tabular-nums"
                 />
@@ -773,22 +880,15 @@ export function AutoPayView() {
                   任务累计上限 (元)
                 </span>
                 <Input
-                  type="number"
-                  min={0}
-                  value={
-                    draft.max_task_total_yuan !== null
-                      ? String(draft.max_task_total_yuan)
-                      : ""
-                  }
+                  type="text"
+                  inputMode="decimal"
+                  value={maxTaskTotalStr}
                   placeholder="不限"
+                  aria-label="任务累计上限 (元)"
                   onChange={(e) => {
-                    const raw = e.target.value.trim();
-                    const n = raw ? Number.parseFloat(raw) : null;
-                    setDraft((prev) => ({
-                      ...prev,
-                      max_task_total_yuan:
-                        n !== null && Number.isFinite(n) ? Math.max(0, n) : null,
-                    }));
+                    setDraftDirty(true);
+                    setSettingsError(null);
+                    setMaxTaskTotalStr(e.target.value);
                   }}
                   className="h-8 font-mono text-xs tabular-nums"
                 />
@@ -799,22 +899,28 @@ export function AutoPayView() {
                   页面超时 (秒)
                 </span>
                 <Input
-                  type="number"
-                  min={3}
-                  value={String(draft.selector_timeout_secs)}
+                  type="text"
+                  inputMode="numeric"
+                  value={selectorTimeoutStr}
+                  aria-label="页面超时 (秒)"
                   onChange={(e) => {
-                    const n = Number.parseInt(e.target.value, 10);
-                    setDraft((prev) => ({
-                      ...prev,
-                      selector_timeout_secs: Number.isFinite(n)
-                        ? Math.max(3, n)
-                        : 15,
-                    }));
+                    setDraftDirty(true);
+                    setSettingsError(null);
+                    setSelectorTimeoutStr(e.target.value);
                   }}
                   className="h-8 font-mono text-xs tabular-nums"
                 />
               </label>
             </div>
+
+            {settingsError ? (
+              <div
+                role="alert"
+                className="rounded-md border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-700 dark:text-rose-300"
+              >
+                {settingsError}
+              </div>
+            ) : null}
 
             {/* Pointer-Event Drag-Sortable Payment Method Priority List */}
             <div className="flex flex-col gap-1.5">
@@ -828,7 +934,11 @@ export function AutoPayView() {
                 {methodEntries.map((item, idx) => {
                   const rank = item.enabled ? (enabledRank += 1) : null;
                   const isDragging = draggingMethod === item.name;
-                  const disableUncheck = item.enabled && enabledMethodCount <= 1;
+                  const disableUncheck =
+                    !item.isCustom &&
+                    item.enabled &&
+                    methodEntries.filter((m) => m.enabled && !m.isCustom).length <=
+                      1;
 
                   return (
                     <div
@@ -881,13 +991,21 @@ export function AutoPayView() {
                         >
                           {item.name}
                         </span>
+                        {item.isCustom ? (
+                          <Badge
+                            variant="destructive"
+                            className="px-1.5 py-0 text-[10px]"
+                          >
+                            收银台不支持
+                          </Badge>
+                        ) : null}
                       </div>
 
                       {item.isCustom ? (
                         <button
                           type="button"
                           onClick={() => handleRemoveCustomMethod(idx)}
-                          title="移除自定义方式"
+                          title="移除不支持的自定义方式"
                           aria-label={`移除 ${item.name}`}
                           className="flex h-6 w-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-destructive/10 hover:text-destructive"
                         >
@@ -899,31 +1017,9 @@ export function AutoPayView() {
                 })}
               </div>
 
-              <div className="flex items-center gap-1.5 pt-0.5">
-                <Input
-                  value={customMethodInput}
-                  onChange={(e) => setCustomMethodInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      handleAddCustomMethod();
-                    }
-                  }}
-                  placeholder="输入自定义方式（如 招行信用卡）"
-                  className="h-7 flex-1 text-xs"
-                />
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="xs"
-                  onClick={handleAddCustomMethod}
-                  disabled={customMethodInput.trim().length === 0}
-                  className="h-7 px-2.5"
-                >
-                  <Plus className="h-3 w-3" />
-                  <span>添加</span>
-                </Button>
-              </div>
+              <p className="pt-0.5 text-[11px] text-muted-foreground">
+                当前收银台仅支持以上 5 种预设付款方式（{PRESET_PAYMENT_METHODS.join(" / ")}），不支持任意自定义名称，避免支付时触发无可用方式拦截。
+              </p>
             </div>
           </section>
         </div>
@@ -1045,17 +1141,17 @@ export function AutoPayView() {
               <div
                 className={cn(
                   "rounded-lg p-2.5 text-xs ring-1 ring-inset",
-                  lastPostPayOutcome.confirmed_paid
+                  lastPostPayOutcome.confirmed_paid === true
                     ? "bg-emerald-500/10 text-emerald-800 ring-emerald-500/30 dark:text-emerald-200"
-                    : lastPostPayOutcome.still_unpaid
+                    : lastPostPayOutcome.still_unpaid === true
                       ? "bg-amber-500/10 text-amber-900 ring-amber-500/30 dark:text-amber-200"
                       : "bg-sky-500/10 text-sky-900 ring-sky-500/30 dark:text-sky-200",
                 )}
               >
                 <div className="font-semibold">
-                  {lastPostPayOutcome.confirmed_paid
+                  {lastPostPayOutcome.confirmed_paid === true
                     ? "回查确认：已支付"
-                    : lastPostPayOutcome.still_unpaid
+                    : lastPostPayOutcome.still_unpaid === true
                       ? "回查结果：仍待支付"
                       : "回查提示：请核验 12306 订单页"}
                 </div>

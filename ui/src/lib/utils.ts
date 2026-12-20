@@ -5,11 +5,13 @@ import type {
   CdnNodeSource,
   OrderIntentStatus,
   PayFlowPhase,
+  SeatType,
   TaskRecord_Serialize,
   TaskState,
   TrainTicket,
   WaitlistState,
 } from "../bindings";
+import { getSeatAvailability, getSeatLabelZh, isSeatWaitlist } from "./seatMap";
 
 export function cn(...inputs: ClassValue[]): string {
   return twMerge(clsx(inputs));
@@ -266,9 +268,25 @@ export interface TaskStateMeta {
   dotClass: string;
   className: string;
   pulse?: boolean;
+  unknown?: boolean;
 }
 
-export function getTaskStateMeta(state: TaskState): TaskStateMeta {
+const KNOWN_TASK_STATES = new Set<string>([
+  "Idle",
+  "Monitoring",
+  "Paused",
+  "LockedPendingPay",
+  "WaitlistActive",
+  "NeedsTakeover",
+  "UnknownResult",
+  "Completed",
+]);
+
+export function isKnownTaskState(state: unknown): state is TaskState {
+  return typeof state === "string" && KNOWN_TASK_STATES.has(state);
+}
+
+export function getTaskStateMeta(state: TaskState | string): TaskStateMeta {
   switch (state) {
     case "Idle":
       return {
@@ -330,6 +348,15 @@ export function getTaskStateMeta(state: TaskState): TaskStateMeta {
         className:
           "bg-emerald-500/12 text-emerald-700 ring-1 ring-inset ring-emerald-500/25 dark:bg-emerald-400/15 dark:text-emerald-300 dark:ring-emerald-400/30",
       };
+    default:
+      return {
+        label: "未知状态（待核验）",
+        dotClass: "bg-orange-500",
+        pulse: true,
+        unknown: true,
+        className:
+          "bg-orange-500/12 text-orange-700 ring-1 ring-inset ring-orange-500/35 dark:bg-orange-400/15 dark:text-orange-300 dark:ring-orange-400/35",
+      };
   }
 }
 
@@ -353,8 +380,11 @@ export function computeAggregateTaskState(
   }
   let highest: TaskState = "Idle";
   for (const task of tasks) {
-    if (TASK_STATE_PRIORITY[task.state] > TASK_STATE_PRIORITY[highest]) {
-      highest = task.state;
+    const normalized: TaskState = isKnownTaskState(task?.state)
+      ? task.state
+      : "UnknownResult";
+    if (TASK_STATE_PRIORITY[normalized] > TASK_STATE_PRIORITY[highest]) {
+      highest = normalized;
     }
   }
   return highest;
@@ -363,10 +393,26 @@ export function computeAggregateTaskState(
 export interface OrderIntentStatusMeta {
   label: string;
   badgeClass: string;
+  unknown?: boolean;
+}
+
+const KNOWN_ORDER_INTENT_STATUSES = new Set<string>([
+  "ConfirmSent",
+  "Queued",
+  "ConfirmedOrder",
+  "FailedTerminal",
+  "UnknownResult",
+  "ReconciledNoOrder",
+]);
+
+export function isKnownOrderIntentStatus(
+  status: unknown,
+): status is OrderIntentStatus {
+  return typeof status === "string" && KNOWN_ORDER_INTENT_STATUSES.has(status);
 }
 
 export function getOrderIntentStatusMeta(
-  status: OrderIntentStatus,
+  status: OrderIntentStatus | string,
 ): OrderIntentStatusMeta {
   switch (status) {
     case "ConfirmSent":
@@ -405,6 +451,13 @@ export function getOrderIntentStatusMeta(
         badgeClass:
           "bg-amber-500/12 text-amber-700 ring-1 ring-inset ring-amber-500/25 dark:bg-amber-400/14 dark:text-amber-300 dark:ring-amber-400/25",
       };
+    default:
+      return {
+        label: "未知订单状态（待核对）",
+        unknown: true,
+        badgeClass:
+          "bg-rose-500/14 text-rose-700 ring-1 ring-inset ring-rose-500/35 dark:bg-rose-400/18 dark:text-rose-300 dark:ring-rose-400/35",
+      };
   }
 }
 
@@ -419,8 +472,15 @@ export function formatPostPayStatusZh(status: string): string {
       return "已在 12306 取消";
     case "absent_from_unpaid_needs_verify":
       return "未查到待支付记录（可能已取消）";
+    case "needs_review":
+      return "结果未知（请人工核对）";
+    case "mixed_ticket_states_needs_verify":
+    case "partial_refund_needs_verify":
+    case "partially_refunded":
+    case "manual_verify_required":
+      return "订单含部分退票或混合状态（请人工核对）";
     default:
-      return "待确认";
+      return "状态未知（请人工核对）";
   }
 }
 
@@ -456,10 +516,26 @@ export function formatBeijingShortDateTime(ms: number): string {
 export interface WaitlistStateMeta {
   label: string;
   badgeClass: string;
+  unknown?: boolean;
+}
+
+const KNOWN_WAITLIST_STATES = new Set<string>([
+  "None",
+  "Preparing",
+  "SubmittedPendingPrepay",
+  "PrepayUnknown",
+  "Active",
+  "Fulfilled",
+  "Cancelled",
+  "Failed",
+]);
+
+export function isKnownWaitlistState(state: unknown): state is WaitlistState {
+  return typeof state === "string" && KNOWN_WAITLIST_STATES.has(state);
 }
 
 export function getWaitlistStateMeta(
-  state: WaitlistState,
+  state: WaitlistState | string,
 ): WaitlistStateMeta | null {
   switch (state) {
     case "None":
@@ -506,10 +582,44 @@ export function getWaitlistStateMeta(
         badgeClass:
           "bg-rose-500/10 text-rose-700 ring-1 ring-inset ring-rose-500/25 dark:text-rose-300",
       };
+    default:
+      return {
+        label: "候补状态未知（待核对）",
+        unknown: true,
+        badgeClass:
+          "bg-rose-500/14 text-rose-700 ring-1 ring-inset ring-rose-500/35 dark:text-rose-300",
+      };
   }
 }
 
-export function isPayPhaseActive(phase: PayFlowPhase): boolean {
+const KNOWN_PAY_PHASES = new Set<string>([
+  "Idle",
+  "Authorizing",
+  "HandingOffSession",
+  "Stage1Account",
+  "Stage2Cashier",
+  "Stage2Submitted",
+  "PostPayVerifying",
+  "PaidConfirmed",
+  "TakenOver",
+  "Blocked",
+  "Failed",
+]);
+
+export function isKnownPayPhase(phase: unknown): phase is PayFlowPhase {
+  return typeof phase === "string" && KNOWN_PAY_PHASES.has(phase);
+}
+
+export function isPayPhaseTerminal(phase: PayFlowPhase | string): boolean {
+  return (
+    phase === "PaidConfirmed" ||
+    phase === "TakenOver" ||
+    phase === "Blocked" ||
+    phase === "Failed"
+  );
+}
+
+export function isPayPhaseActive(phase: PayFlowPhase | string): boolean {
   return (
     phase === "Authorizing" ||
     phase === "HandingOffSession" ||
@@ -524,9 +634,10 @@ export interface PayPhaseMeta {
   label: string;
   badgeClass: string;
   pulse?: boolean;
+  unknown?: boolean;
 }
 
-export function getPayPhaseMeta(phase: PayFlowPhase): PayPhaseMeta {
+export function getPayPhaseMeta(phase: PayFlowPhase | string): PayPhaseMeta {
   switch (phase) {
     case "Idle":
       return {
@@ -601,6 +712,14 @@ export function getPayPhaseMeta(phase: PayFlowPhase): PayPhaseMeta {
         badgeClass:
           "bg-rose-500/12 text-rose-700 ring-1 ring-inset ring-rose-500/30 dark:text-rose-300",
       };
+    default:
+      return {
+        label: "未知支付状态（请人工核对）",
+        pulse: true,
+        unknown: true,
+        badgeClass:
+          "bg-rose-500/14 text-rose-700 ring-1 ring-inset ring-rose-500/35 dark:text-rose-300",
+      };
   }
 }
 
@@ -609,7 +728,9 @@ export interface CdnNodeHealthMeta {
   badgeClass: string;
 }
 
-export function getCdnNodeHealthMeta(health: CdnNodeHealth): CdnNodeHealthMeta {
+export function getCdnNodeHealthMeta(
+  health: CdnNodeHealth | string,
+): CdnNodeHealthMeta {
   switch (health) {
     case "Prewarmed":
       return {
@@ -641,10 +762,16 @@ export function getCdnNodeHealthMeta(health: CdnNodeHealth): CdnNodeHealthMeta {
         badgeClass:
           "bg-muted/80 text-muted-foreground ring-1 ring-inset ring-border",
       };
+    default:
+      return {
+        label: "未知",
+        badgeClass:
+          "bg-orange-500/12 text-orange-700 ring-1 ring-inset ring-orange-500/30 dark:bg-orange-400/15 dark:text-orange-300 dark:ring-orange-400/30",
+      };
   }
 }
 
-export function getCdnNodeSourceLabel(source: CdnNodeSource): string {
+export function getCdnNodeSourceLabel(source: CdnNodeSource | string): string {
   switch (source) {
     case "Ecs":
       return "ECS";
@@ -654,5 +781,184 @@ export function getCdnNodeSourceLabel(source: CdnNodeSource): string {
       return "种子";
     case "History":
       return "历史";
+    default:
+      return typeof source === "string" && source.trim() ? source : "未知";
   }
+}
+
+export interface StrictNumericResult {
+  ok: boolean;
+  value: number | null;
+  error?: string;
+}
+
+const STRICT_INT_RE = /^\d+$/;
+const STRICT_DECIMAL_RE = /^\d+(?:\.\d{1,2})?$/;
+
+export function parseStrictOptionalInt(
+  raw: string,
+  options: { min?: number; max?: number; label: string },
+): StrictNumericResult {
+  const { min = 0, max = 1_000_000, label } = options;
+  if (typeof raw !== "string") {
+    return { ok: false, value: null, error: `${label}格式无效` };
+  }
+  if (raw === "") {
+    return { ok: true, value: null };
+  }
+  if (/^\s+$/.test(raw)) {
+    return { ok: false, value: null, error: `${label}不能仅包含空白字符` };
+  }
+  if (raw !== raw.trim()) {
+    return { ok: false, value: null, error: `${label}不能包含前后空白字符` };
+  }
+  if (raw.startsWith("-")) {
+    return { ok: false, value: null, error: `${label}不能为负数` };
+  }
+  if (!STRICT_INT_RE.test(raw)) {
+    return { ok: false, value: null, error: `${label}必须为非负整数` };
+  }
+  if (raw.length > 15) {
+    return {
+      ok: false,
+      value: null,
+      error: `${label}数值过大（最大允许 ${max}）`,
+    };
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    return {
+      ok: false,
+      value: null,
+      error: `${label}需在 ${min}–${max} 之间`,
+    };
+  }
+  return { ok: true, value };
+}
+
+export function parseStrictRequiredInt(
+  raw: string,
+  options: { min?: number; max?: number; label: string },
+): StrictNumericResult {
+  const { label } = options;
+  if (typeof raw !== "string" || raw === "" || /^\s+$/.test(raw)) {
+    return { ok: false, value: null, error: `请输入有效的${label}` };
+  }
+  return parseStrictOptionalInt(raw, options);
+}
+
+export function parseStrictOptionalDecimal(
+  raw: string,
+  options: { min?: number; max?: number; label: string },
+): StrictNumericResult {
+  const { min = 0, max = 1_000_000, label } = options;
+  if (typeof raw !== "string") {
+    return { ok: false, value: null, error: `${label}格式无效` };
+  }
+  if (raw === "") {
+    return { ok: true, value: null };
+  }
+  if (/^\s+$/.test(raw)) {
+    return { ok: false, value: null, error: `${label}不能仅包含空白字符` };
+  }
+  if (raw !== raw.trim()) {
+    return { ok: false, value: null, error: `${label}不能包含前后空白字符` };
+  }
+  if (raw.startsWith("-")) {
+    return { ok: false, value: null, error: `${label}不能为负数` };
+  }
+  if (!STRICT_DECIMAL_RE.test(raw)) {
+    return {
+      ok: false,
+      value: null,
+      error: `${label}必须为合法数字（最多保留两位小数）`,
+    };
+  }
+  const intPart = raw.split(".")[0] ?? "";
+  if (intPart.length > 12) {
+    return {
+      ok: false,
+      value: null,
+      error: `${label}数值过大（最大允许 ${max}）`,
+    };
+  }
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < min || value > max) {
+    return {
+      ok: false,
+      value: null,
+      error: `${label}需在 ${min}–${max} 之间`,
+    };
+  }
+  return { ok: true, value };
+}
+
+export interface WaitlistSelectionDiagnosis {
+  eligibleCount: number;
+  totalChecked: number;
+  blockers: string[];
+}
+
+export function diagnoseWaitlistSelection(
+  trains: ReadonlyArray<TrainTicket>,
+  selectedSeats: ReadonlyArray<SeatType>,
+  options: { rejectNoSeat: boolean; isReferenceData?: boolean },
+): WaitlistSelectionDiagnosis {
+  if (options.isReferenceData || trains.length === 0) {
+    return { eligibleCount: 0, totalChecked: 0, blockers: [] };
+  }
+  const effectiveSeats = options.rejectNoSeat
+    ? selectedSeats.filter((seat) => seat !== "NoSeat")
+    : [...selectedSeats];
+  if (effectiveSeats.length === 0) {
+    return {
+      eligibleCount: 0,
+      totalChecked: trains.length,
+      blockers: ["当前开启了「无座不提交」且未选择其他席别，无法生成候补候选"],
+    };
+  }
+
+  let eligibleCount = 0;
+  const blockers: string[] = [];
+  for (const train of trains) {
+    if (train.not_on_sale === true) {
+      blockers.push(`${train.train_code} 尚未开售，开售前无法候补`);
+      continue;
+    }
+    if (train.waitlist_eligible !== true) {
+      blockers.push(`${train.train_code} 当前 12306 未开放候补资格`);
+      continue;
+    }
+    const blocked = Array.isArray(train.waitlist_blocked_seats)
+      ? train.waitlist_blocked_seats
+      : [];
+    const supported = Array.isArray(train.supported_seats)
+      ? train.supported_seats
+      : [];
+    const matchingSeats = effectiveSeats.filter((seat) => {
+      const avail = getSeatAvailability(train.seats, seat);
+      if (avail === "NotOnSale") return false;
+      if (blocked.includes(seat)) return false;
+      return supported.includes(seat) || isSeatWaitlist(avail);
+    });
+    if (matchingSeats.length > 0) {
+      eligibleCount += 1;
+      continue;
+    }
+    const allBlocked = effectiveSeats.every((seat) => blocked.includes(seat));
+    if (allBlocked) {
+      blockers.push(
+        `${train.train_code} 所选席别（${effectiveSeats.map(getSeatLabelZh).join("、")}）候补名额已满或被 12306 禁止`,
+      );
+    } else {
+      blockers.push(
+        `${train.train_code} 不支持所选席别（${effectiveSeats.map(getSeatLabelZh).join("、")}）候补`,
+      );
+    }
+  }
+  return {
+    eligibleCount,
+    totalChecked: trains.length,
+    blockers,
+  };
 }

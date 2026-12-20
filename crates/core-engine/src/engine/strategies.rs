@@ -14,9 +14,35 @@ pub(super) struct TrainWatch {
     baseline: HashMap<String, HashSet<String>>,
     enrolled: HashMap<String, HashSet<String>>,
     stops: HashMap<(String, String), Vec<TrainStop>>,
+    failed_stops: HashMap<(String, String), StopFailure>,
+}
+
+struct StopFailure {
+    attempts: u32,
+    next_retry: Instant,
 }
 
 impl TrainWatch {
+    fn can_query_stops(&self, key: &(String, String)) -> bool {
+        self.failed_stops
+            .get(key)
+            .is_none_or(|failure| failure.next_retry <= Instant::now())
+    }
+
+    fn stop_failed(&mut self, key: (String, String)) {
+        let failure = self.failed_stops.entry(key).or_insert(StopFailure {
+            attempts: 0,
+            next_retry: Instant::now(),
+        });
+        failure.attempts = failure.attempts.saturating_add(1).min(6);
+        let delay = Duration::from_secs(1_u64 << failure.attempts.min(5));
+        failure.next_retry = Instant::now() + delay.min(Duration::from_secs(30));
+    }
+
+    fn stop_succeeded(&mut self, key: &(String, String)) {
+        self.failed_stops.remove(key);
+    }
+
     fn observe(&mut self, config: &TaskConfig, date: &str, trains: &[TrainTicket]) -> Vec<String> {
         if !config.watch_new_trains {
             return Vec::new();
@@ -312,7 +338,6 @@ impl BookingEngine {
                 != NormalWaitlistCoordination::NormalFirstFallbackWaitlist;
         let mut waitlist_queries = Vec::new();
         let mut time_window_candidates = Vec::new();
-        let mut failed_stop_lookups = HashSet::new();
 
         for date in &config.train_dates {
             let primary = TicketQueryParams {
@@ -399,20 +424,21 @@ impl BookingEngine {
                             continue;
                         }
                         let key = (base.train_no.clone(), base.train_start_date.clone());
-                        if failed_stop_lookups.contains(&key) {
+                        if !train_watch.can_query_stops(&key) {
                             continue;
                         }
-                        if let Entry::Vacant(entry) = train_watch.stops.entry(key.clone()) {
+                        if !train_watch.stops.contains_key(&key) {
                             let Some(Ok(stops)) =
                                 cancellable(cancel, self.verified_stops(&session, base)).await
                             else {
                                 if cancel.is_cancelled() {
                                     return Ok(true);
                                 }
-                                failed_stop_lookups.insert(key);
+                                train_watch.stop_failed(key);
                                 continue;
                             };
-                            entry.insert(stops);
+                            train_watch.stop_succeeded(&key);
+                            train_watch.stops.insert(key.clone(), stops);
                         }
                         let Some(route) = verified_extension(
                             &train_watch.stops[&key],
@@ -483,20 +509,20 @@ impl BookingEngine {
                                         .await
                                 }
                             };
-                            let Some(Ok(original)) = cancellable(
-                                cancel,
-                                quote(base, route.original_from, route.original_to),
-                            )
-                            .await
-                            else {
+                            let (original, extended) = tokio::join!(
+                                cancellable(
+                                    cancel,
+                                    quote(base, route.original_from, route.original_to)
+                                ),
+                                cancellable(cancel, quote(train, route.from, route.to)),
+                            );
+                            let Some(Ok(original)) = original else {
                                 if cancel.is_cancelled() {
                                     return Ok(true);
                                 }
                                 continue;
                             };
-                            let Some(Ok(extended)) =
-                                cancellable(cancel, quote(train, route.from, route.to)).await
-                            else {
+                            let Some(Ok(extended)) = extended else {
                                 if cancel.is_cancelled() {
                                     return Ok(true);
                                 }
@@ -1006,6 +1032,19 @@ mod tests {
             .train_code,
             "G2"
         );
+    }
+
+    #[test]
+    fn failed_stop_lookup_has_bounded_negative_backoff_and_recovers() {
+        let mut watch = TrainWatch::default();
+        let key = ("24000G00010A".to_owned(), "2026-12-01".to_owned());
+        assert!(watch.can_query_stops(&key));
+        watch.stop_failed(key.clone());
+        assert!(!watch.can_query_stops(&key));
+        watch.failed_stops.get_mut(&key).unwrap().next_retry = Instant::now();
+        assert!(watch.can_query_stops(&key));
+        watch.stop_succeeded(&key);
+        assert!(watch.can_query_stops(&key));
     }
 
     #[test]

@@ -148,7 +148,18 @@ async fn fare(State(mock): State<Arc<RailMock>>, Query(query): Query<FormData>) 
         "04" => "¥100.00",
         _ => "not verified",
     };
-    Json(json!({"status":true,"httpstatus":200,"data":{"O":amount}}))
+    Json(json!({
+        "status": true,
+        "httpstatus": 200,
+        "data": {
+            "train_no": query["train_no"],
+            "from_station_no": query["from_station_no"],
+            "to_station_no": query["to_station_no"],
+            "train_date": query["train_date"],
+            "station_train_code": "G1",
+            "O": amount
+        }
+    }))
 }
 
 async fn query(State(mock): State<Arc<RailMock>>, Query(query): Query<FormData>) -> Json<Value> {

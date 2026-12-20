@@ -48,17 +48,19 @@ impl BookingEngine {
         if refreshed.is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
             return;
         }
-        *refreshed = Some(Instant::now());
         match engine.discover_and_probe().await {
             Ok(()) => {
                 *refreshed = Some(Instant::now());
                 engine.report(LogLevel::Debug, "已在后台刷新 CDN 节点", None);
             }
-            Err(_) => engine.report(
-                LogLevel::Debug,
-                "暂未完成后台 CDN 节点预热，可继续使用直连查询",
-                None,
-            ),
+            Err(_) => {
+                *refreshed = None;
+                engine.report(
+                    LogLevel::Debug,
+                    "暂未完成后台 CDN 节点预热，可继续使用直连查询",
+                    None,
+                );
+            }
         }
     }
 
@@ -98,7 +100,7 @@ impl BookingEngine {
             {
                 engine
                     .cdn
-                    .probe_due_nodes(&target, Some(engine.budget.clone()))
+                    .probe_due_nodes(&target, Some(engine.budget.probe_gate()))
                     .await;
             }
             if engine.persist_cdn_scores().is_err() {
@@ -140,7 +142,10 @@ impl BookingEngine {
             .cdn_probe_target()
             .await
             .map_err(|error| error.to_string())?;
-        let report = self.cdn.probe_all(&target, Some(self.budget.clone())).await;
+        let report = self
+            .cdn
+            .probe_all(&target, Some(self.budget.probe_gate()))
+            .await;
         self.persist_cdn_scores()
             .map_err(|error| error.to_string())?;
         Ok(report)
@@ -195,6 +200,6 @@ mod tests {
         engine.set_cdn_enabled(true).unwrap();
         assert!(engine.cdn_needs_warmup());
         BookingEngine::warm_cdn_in_background(Arc::downgrade(&engine)).await;
-        assert!(engine.cdn_refresh.lock().await.is_some());
+        assert!(engine.cdn_refresh.lock().await.is_none());
     }
 }

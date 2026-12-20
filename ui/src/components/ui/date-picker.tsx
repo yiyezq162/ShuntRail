@@ -473,10 +473,17 @@ function parseDateTimeParts(value: string, fallbackDate: string): {
   };
 }
 
-function clampNumericPart(raw: string, max: number): number {
-  const parsed = Number.parseInt(raw.replace(/\D/g, ""), 10);
-  if (!Number.isFinite(parsed)) return 0;
+function parseEditableTimePart(raw: string, max: number, fallback: number): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  if (!/^\d{1,2}$/.test(trimmed)) return fallback;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(parsed)) return fallback;
   return Math.min(max, Math.max(0, parsed));
+}
+
+function sanitizeTimeDigits(raw: string): string {
+  return raw.replace(/\D/g, "").slice(0, 2);
 }
 
 export interface DateTimePickerPopoverProps {
@@ -511,6 +518,9 @@ export function DateTimePickerPopover({
   const [draftHour, setDraftHour] = useState(initialParts.hour);
   const [draftMinute, setDraftMinute] = useState(initialParts.minute);
   const [draftSecond, setDraftSecond] = useState(initialParts.second);
+  const [hourText, setHourText] = useState(() => pad2(initialParts.hour));
+  const [minuteText, setMinuteText] = useState(() => pad2(initialParts.minute));
+  const [secondText, setSecondText] = useState(() => pad2(initialParts.second));
 
   const initialYm = parseYearMonth(initialParts.date);
   const [viewYear, setViewYear] = useState(initialYm.year);
@@ -518,9 +528,12 @@ export function DateTimePickerPopover({
 
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const wasOpenRef = useRef(false);
 
   useEffect(() => {
-    if (open) {
+    const justOpened = open && !wasOpenRef.current;
+    wasOpenRef.current = open;
+    if (justOpened) {
       const parts = parseDateTimeParts(value, addDaysFromTodayCst(1));
       const clampedDate =
         parts.date < effectiveMinDate ? effectiveMinDate : parts.date;
@@ -528,6 +541,9 @@ export function DateTimePickerPopover({
       setDraftHour(parts.hour);
       setDraftMinute(parts.minute);
       setDraftSecond(parts.second);
+      setHourText(pad2(parts.hour));
+      setMinuteText(pad2(parts.minute));
+      setSecondText(pad2(parts.second));
       const ym = parseYearMonth(clampedDate);
       setViewYear(ym.year);
       setViewMonth(ym.month);
@@ -547,12 +563,71 @@ export function DateTimePickerPopover({
     onChange(`${date}T${pad2(hour)}:${pad2(minute)}:${pad2(second)}`);
   };
 
+  const resolveDraftTime = (overrides?: {
+    hourText?: string;
+    minuteText?: string;
+    secondText?: string;
+  }) => {
+    const h = parseEditableTimePart(
+      overrides?.hourText ?? hourText,
+      23,
+      draftHour,
+    );
+    const m = parseEditableTimePart(
+      overrides?.minuteText ?? minuteText,
+      59,
+      draftMinute,
+    );
+    const s = parseEditableTimePart(
+      overrides?.secondText ?? secondText,
+      59,
+      draftSecond,
+    );
+    return { h, m, s };
+  };
+
+  const commitDraftInputs = (
+    dateOverride?: string,
+    overrides?: { hourText?: string; minuteText?: string; secondText?: string },
+  ) => {
+    const targetDate = dateOverride ?? draftDate;
+    const { h, m, s } = resolveDraftTime(overrides);
+    setDraftDate(targetDate);
+    setDraftHour(h);
+    setDraftMinute(m);
+    setDraftSecond(s);
+    setHourText(pad2(h));
+    setMinuteText(pad2(m));
+    setSecondText(pad2(s));
+    commitValue(targetDate, h, m, s);
+  };
+
+  const stepTimePart = (
+    part: "hour" | "minute" | "second",
+    delta: number,
+  ) => {
+    const { h, m, s } = resolveDraftTime();
+    const nextH = part === "hour" ? (h + delta + 24) % 24 : h;
+    const nextM = part === "minute" ? (m + delta + 60) % 60 : m;
+    const nextS = part === "second" ? (s + delta + 60) % 60 : s;
+    setDraftHour(nextH);
+    setDraftMinute(nextM);
+    setDraftSecond(nextS);
+    setHourText(pad2(nextH));
+    setMinuteText(pad2(nextM));
+    setSecondText(pad2(nextS));
+    commitValue(draftDate, nextH, nextM, nextS);
+  };
+
   const applyPreset = (date: string, hour: number, minute = 0, second = 0) => {
     const targetDate = date < effectiveMinDate ? effectiveMinDate : date;
     setDraftDate(targetDate);
     setDraftHour(hour);
     setDraftMinute(minute);
     setDraftSecond(second);
+    setHourText(pad2(hour));
+    setMinuteText(pad2(minute));
+    setSecondText(pad2(second));
     const ym = parseYearMonth(targetDate);
     setViewYear(ym.year);
     setViewMonth(ym.month);
@@ -633,8 +708,7 @@ export function DateTimePickerPopover({
               viewMonth={viewMonth}
               onStepMonth={handleStepMonth}
               onSelectDate={(dateStr) => {
-                setDraftDate(dateStr);
-                commitValue(dateStr, draftHour, draftMinute, draftSecond);
+                commitDraftInputs(dateStr);
               }}
               showPresaleBadges={false}
             />
@@ -648,11 +722,29 @@ export function DateTimePickerPopover({
                   type="text"
                   inputMode="numeric"
                   maxLength={2}
-                  value={pad2(draftHour)}
+                  value={hourText}
+                  onFocus={(e) => e.currentTarget.select()}
                   onChange={(e) => {
-                    const next = clampNumericPart(e.target.value, 23);
-                    setDraftHour(next);
-                    commitValue(draftDate, next, draftMinute, draftSecond);
+                    const digits = sanitizeTimeDigits(e.target.value);
+                    setHourText(digits);
+                    if (digits.length > 0) {
+                      const clamped = parseEditableTimePart(digits, 23, draftHour);
+                      setDraftHour(clamped);
+                    }
+                  }}
+                  onBlur={() => commitDraftInputs()}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      stepTimePart("hour", 1);
+                    } else if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      stepTimePart("hour", -1);
+                    } else if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitDraftInputs();
+                      setOpen(false);
+                    }
                   }}
                   aria-label="小时"
                   className="h-7 w-9 rounded border border-input bg-surface-subtle text-center text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
@@ -662,11 +754,29 @@ export function DateTimePickerPopover({
                   type="text"
                   inputMode="numeric"
                   maxLength={2}
-                  value={pad2(draftMinute)}
+                  value={minuteText}
+                  onFocus={(e) => e.currentTarget.select()}
                   onChange={(e) => {
-                    const next = clampNumericPart(e.target.value, 59);
-                    setDraftMinute(next);
-                    commitValue(draftDate, draftHour, next, draftSecond);
+                    const digits = sanitizeTimeDigits(e.target.value);
+                    setMinuteText(digits);
+                    if (digits.length > 0) {
+                      const clamped = parseEditableTimePart(digits, 59, draftMinute);
+                      setDraftMinute(clamped);
+                    }
+                  }}
+                  onBlur={() => commitDraftInputs()}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      stepTimePart("minute", 1);
+                    } else if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      stepTimePart("minute", -1);
+                    } else if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitDraftInputs();
+                      setOpen(false);
+                    }
                   }}
                   aria-label="分钟"
                   className="h-7 w-9 rounded border border-input bg-surface-subtle text-center text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
@@ -676,11 +786,29 @@ export function DateTimePickerPopover({
                   type="text"
                   inputMode="numeric"
                   maxLength={2}
-                  value={pad2(draftSecond)}
+                  value={secondText}
+                  onFocus={(e) => e.currentTarget.select()}
                   onChange={(e) => {
-                    const next = clampNumericPart(e.target.value, 59);
-                    setDraftSecond(next);
-                    commitValue(draftDate, draftHour, draftMinute, next);
+                    const digits = sanitizeTimeDigits(e.target.value);
+                    setSecondText(digits);
+                    if (digits.length > 0) {
+                      const clamped = parseEditableTimePart(digits, 59, draftSecond);
+                      setDraftSecond(clamped);
+                    }
+                  }}
+                  onBlur={() => commitDraftInputs()}
+                  onKeyDown={(e) => {
+                    if (e.key === "ArrowUp") {
+                      e.preventDefault();
+                      stepTimePart("second", 1);
+                    } else if (e.key === "ArrowDown") {
+                      e.preventDefault();
+                      stepTimePart("second", -1);
+                    } else if (e.key === "Enter") {
+                      e.preventDefault();
+                      commitDraftInputs();
+                      setOpen(false);
+                    }
                   }}
                   aria-label="秒"
                   className="h-7 w-9 rounded border border-input bg-surface-subtle text-center text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
@@ -706,7 +834,7 @@ export function DateTimePickerPopover({
               <button
                 type="button"
                 onClick={() => {
-                  commitValue(draftDate, draftHour, draftMinute, draftSecond);
+                  commitDraftInputs();
                   setOpen(false);
                 }}
                 className="btn-rail-primary rounded-md px-3 py-1 text-[11px] font-medium"

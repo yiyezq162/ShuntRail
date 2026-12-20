@@ -26,6 +26,7 @@ pub struct Mock {
     pub session_mode: AtomicUsize,
     pub submits: AtomicUsize,
     pub confirms: AtomicUsize,
+    pub purpose_codes: Mutex<Vec<String>>,
     pub waits: AtomicUsize,
     pub active: AtomicUsize,
     pub peak: AtomicUsize,
@@ -176,13 +177,17 @@ async fn submit(
         ("train_date", "2026-12-02"),
         ("back_train_date", "2026-12-02"),
         ("tour_flag", "dc"),
-        ("purpose_codes", "ADULT"),
         ("query_from_station_name", "北京南"),
         ("query_to_station_name", "上海虹桥"),
         ("undefined", ""),
     ] {
         assert_eq!(form[key], value);
     }
+    assert!(matches!(form["purpose_codes"].as_str(), "ADULT" | "0X00"));
+    mock.purpose_codes
+        .lock()
+        .unwrap()
+        .push(form["purpose_codes"].clone());
     mock.submits.fetch_add(1, SeqCst);
     let count = mock.active.fetch_add(1, SeqCst) + 1;
     mock.peak.fetch_max(count, SeqCst);
@@ -256,13 +261,17 @@ async fn count(
         ("fromStationTelecode", "VNP"),
         ("toStationTelecode", "AOH"),
         ("leftTicket", "original"),
-        ("purpose_codes", "00"),
         ("train_location", "P2"),
         ("REPEAT_SUBMIT_TOKEN", "token"),
         ("_json_att", ""),
     ] {
         assert_eq!(form[key], value);
     }
+    assert!(matches!(form["purpose_codes"].as_str(), "ADULT" | "0X00"));
+    mock.purpose_codes
+        .lock()
+        .unwrap()
+        .push(form["purpose_codes"].clone());
     Json(json!({"status":true,"data":{"count":"0","ticket":"updated"}}))
 }
 
@@ -273,7 +282,6 @@ async fn confirm(
     check_credentials(&form);
     for (key, value) in [
         ("randCode", ""),
-        ("purpose_codes", "00"),
         ("key_check_isChange", "secret"),
         ("leftTicketStr", "updated"),
         ("train_location", "P2"),
@@ -287,6 +295,11 @@ async fn confirm(
     ] {
         assert_eq!(form[key], value);
     }
+    assert!(matches!(form["purpose_codes"].as_str(), "ADULT" | "0X00"));
+    mock.purpose_codes
+        .lock()
+        .unwrap()
+        .push(form["purpose_codes"].clone());
     if let Some(path) = &mock.database {
         let reader = rusqlite::Connection::open(path).unwrap();
         let count: i64 = reader

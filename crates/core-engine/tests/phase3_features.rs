@@ -499,7 +499,7 @@ async fn buy_long_ride_short_skips_over_cap_and_preserves_boarding_date() {
             .iter()
             .map(|(from, _, date)| (from.as_str(), date.as_str()))
             .collect::<Vec<_>>(),
-        [("04", LATER), ("02", TRAVEL), ("04", LATER), ("03", TRAVEL)]
+        [("04", LATER), ("02", TRAVEL), ("03", TRAVEL)]
     );
     let queries = rig.mock.queries.lock().unwrap().clone();
     assert_eq!(

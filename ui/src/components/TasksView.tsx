@@ -1,4 +1,5 @@
 import { useMemo } from "react";
+import type { TaskRecord_Serialize } from "../bindings";
 import {
   ChevronRight,
   CreditCard,
@@ -15,7 +16,7 @@ import {
   Trash2,
   Unlock,
 } from "lucide-react";
-import { SEAT_META, formatSeatListZh } from "../lib/seatMap";
+import { formatSeatListZh, getSeatLabelZh } from "../lib/seatMap";
 import {
   cn,
   formatBeijingShortDateTime,
@@ -24,7 +25,12 @@ import {
   getTaskStateMeta,
   getWaitlistStateMeta,
   isBeyondPresaleWindow,
+  isKnownOrderIntentStatus,
+  isKnownPayPhase,
+  isKnownTaskState,
+  isKnownWaitlistState,
   isPayPhaseActive,
+  parseStrictOptionalDecimal,
 } from "../lib/utils";
 import { useAppStore } from "../store/useAppStore";
 import { Badge } from "./ui/badge";
@@ -81,16 +87,23 @@ export function TasksView() {
     [tasks],
   );
   const unresolvedIntents = useMemo(
-    () => orderIntents.filter((i) => i.status === "UnknownResult"),
+    () =>
+      orderIntents.filter(
+        (i) =>
+          i.status === "UnknownResult" || !isKnownOrderIntentStatus(i.status),
+      ),
     [orderIntents],
   );
 
-  const payActive = Boolean(paySession && isPayPhaseActive(paySession.phase));
+  const payActive = Boolean(
+    paySession &&
+      (isPayPhaseActive(paySession.phase) || !isKnownPayPhase(paySession.phase)),
+  );
   const showActiveOrdersSection =
     unpaidOrders.length > 0 ||
     unpaidOrdersQueried ||
     unresolvedIntents.length > 0 ||
-    (lastReconcileOutcome?.resolved_waitlist_orders.length ?? 0) > 0;
+    (lastReconcileOutcome?.resolved_waitlist_orders?.length ?? 0) > 0;
 
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-3 overflow-y-auto pr-0.5">
@@ -227,9 +240,47 @@ export function TasksView() {
       ) : (
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
           {tasks.map((task) => {
+            const taskConfig = task.config ?? ({} as TaskRecord_Serialize["config"]);
+            const seatPriorities = Array.isArray(taskConfig.seat_priorities)
+              ? taskConfig.seat_priorities
+              : [];
+            const trainDates = Array.isArray(taskConfig.train_dates)
+              ? taskConfig.train_dates
+              : [];
+            const trainRoutes = Array.isArray(taskConfig.train_routes)
+              ? taskConfig.train_routes
+              : [];
+            const trainCodes = Array.isArray(taskConfig.train_codes)
+              ? taskConfig.train_codes
+              : [];
+            const trainTypes = Array.isArray(taskConfig.train_types)
+              ? taskConfig.train_types
+              : [];
+            const taskPassengers = Array.isArray(taskConfig.passengers)
+              ? taskConfig.passengers
+              : [];
+            const waitlistEnabled = taskConfig.waitlist?.enabled === true;
+            const partialSubmitEnabled =
+              taskConfig.partial_submit?.enabled === true;
+            const multiStationEnabled =
+              taskConfig.multi_station?.enabled === true;
+            const multiStationExtensions = Array.isArray(
+              taskConfig.multi_station?.extensions,
+            )
+              ? taskConfig.multi_station.extensions
+              : [];
+            const watchNewTrains = taskConfig.watch_new_trains === true;
+            const autoEnrollNewTrains =
+              taskConfig.auto_enroll_new_trains === true;
+            const fallbackToTimeWindow =
+              taskConfig.fallback_to_time_window === true;
+
             const stateMeta = getTaskStateMeta(task.state);
             const waitlistMeta = getWaitlistStateMeta(task.waitlist_state);
-            const taskGroupId = task.group_id ?? task.config.group_id;
+            const hasUnknownEnum =
+              !isKnownTaskState(task.state) ||
+              !isKnownWaitlistState(task.waitlist_state);
+            const taskGroupId = task.group_id ?? taskConfig.group_id ?? null;
             const groupName = taskGroupId
               ? (alternativeGroups.find((g) => g.id === taskGroupId)?.name ??
                 `分组 ${taskGroupId.slice(0, 6)}`)
@@ -240,16 +291,19 @@ export function TasksView() {
               task.state === "WaitlistActive" ||
               task.waitlist_state === "SubmittedPendingPrepay" ||
               task.waitlist_state === "PrepayUnknown" ||
-              task.waitlist_state === "Active";
+              task.waitlist_state === "Active" ||
+              !isKnownWaitlistState(task.waitlist_state);
             const startDisabled =
               !isTauri ||
               taskMutationId !== null ||
               isMonitoring ||
               hasActiveWaitlist ||
+              hasUnknownEnum ||
               task.state === "UnknownResult" ||
+              task.state === "NeedsTakeover" ||
               task.state === "LockedPendingPay";
-            const firstSeat = task.config.seat_priorities[0] ?? null;
-            const seatLabel = firstSeat ? SEAT_META[firstSeat].zh : "默认席别";
+            const firstSeat = seatPriorities[0] ?? null;
+            const seatLabel = firstSeat ? getSeatLabelZh(firstSeat) : "默认席别";
             const isConfirmingQueue =
               isMonitoring &&
               orderIntents.some(
@@ -257,16 +311,21 @@ export function TasksView() {
                   i.task_id === task.id &&
                   (i.status === "ConfirmSent" || i.status === "Queued"),
               );
+            const saleStartAtMs =
+              typeof taskConfig.sale_start_at_ms === "number" &&
+              Number.isFinite(taskConfig.sale_start_at_ms)
+                ? taskConfig.sale_start_at_ms
+                : null;
             const isPrebooking =
-              (task.config.sale_start_at_ms !== null &&
-                task.config.sale_start_at_ms > Date.now()) ||
-              task.config.train_dates.some((d) => isBeyondPresaleWindow(d));
-            const routes = task.config.train_routes;
-            const queryPair = `${task.config.from_station_name} → ${task.config.to_station_name}`;
+              (saleStartAtMs !== null && saleStartAtMs > Date.now()) ||
+              trainDates.some((d) => isBeyondPresaleWindow(d));
+            const routes = trainRoutes;
+            const queryPair = `${taskConfig.from_station_name ?? ""} → ${taskConfig.to_station_name ?? ""}`;
             const hasTimeWindow = Boolean(
-              task.config.departure_time_start ||
-                task.config.departure_time_end,
+              taskConfig.departure_time_start || taskConfig.departure_time_end,
             );
+            const waitingForWaitlistFallback =
+              isMonitoring && waitlistEnabled && task.waitlist_state === "None";
 
             return (
               <div
@@ -277,7 +336,7 @@ export function TasksView() {
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-1.5">
                       <span className="text-[13.5px] font-semibold text-foreground truncate">
-                        {task.config.name}
+                        {taskConfig.name || task.id}
                       </span>
                       <span
                         className={cn(
@@ -303,9 +362,11 @@ export function TasksView() {
                         >
                           {waitlistMeta.label}
                         </span>
-                      ) : task.config.waitlist.enabled ? (
+                      ) : waitlistEnabled ? (
                         <Badge variant="info" className="text-[10px]">
-                          候补已开启
+                          {waitingForWaitlistFallback
+                            ? "待转候补（余票监控中）"
+                            : "候补已开启"}
                         </Badge>
                       ) : null}
                       {task.last_waitlist_success_rate &&
@@ -314,11 +375,9 @@ export function TasksView() {
                           兑现率：{task.last_waitlist_success_rate}
                         </Badge>
                       ) : null}
-                      {task.config.watch_new_trains ? (
+                      {watchNewTrains ? (
                         <Badge variant="info" className="text-[10px]">
-                          {task.config.auto_enroll_new_trains
-                            ? "自动抢临客"
-                            : "临客监控"}
+                          {autoEnrollNewTrains ? "自动抢临客" : "临客监控"}
                         </Badge>
                       ) : null}
                       {isPrebooking ? (
@@ -335,7 +394,7 @@ export function TasksView() {
 
                     <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11.5px] text-muted-foreground">
                       <span className="font-mono tabular-nums">
-                        {task.config.train_dates.join(" / ")}
+                        {trainDates.join(" / ")}
                       </span>
                       {routes.length > 0 ? (
                         routes.map((route) => (
@@ -348,7 +407,7 @@ export function TasksView() {
                         ))
                       ) : (
                         <span className="font-semibold text-foreground">
-                          {task.config.train_codes.join("、") || "不限车次"} {queryPair}
+                          {trainCodes.join("、") || "不限车次"} {queryPair}
                         </span>
                       )}
                     </div>
@@ -362,9 +421,11 @@ export function TasksView() {
                         onClick={() => void startTask(task.id)}
                         disabled={startDisabled}
                         title={
-                          hasActiveWaitlist
-                            ? "存在进行中的候补单，暂不可重启或删除"
-                            : undefined
+                          hasUnknownEnum
+                            ? "任务状态未知，已禁用启动与删除，请先核验"
+                            : hasActiveWaitlist
+                              ? "存在进行中的候补单，暂不可重启或删除"
+                              : undefined
                         }
                         className="h-7 px-2.5 text-emerald-700 dark:text-emerald-300"
                       >
@@ -400,14 +461,19 @@ export function TasksView() {
                         !isTauri ||
                         isMonitoring ||
                         hasActiveWaitlist ||
+                        hasUnknownEnum ||
+                        task.state === "UnknownResult" ||
+                        task.state === "LockedPendingPay" ||
                         taskMutationId !== null
                       }
                       title={
-                        isMonitoring
-                          ? "请先停止任务后再删除"
-                          : hasActiveWaitlist
-                            ? "存在进行中的候补单，暂不可重启或删除"
-                            : "删除任务"
+                        hasUnknownEnum
+                          ? "任务状态未知，暂不可删除"
+                          : isMonitoring
+                            ? "请先停止任务后再删除"
+                            : hasActiveWaitlist
+                              ? "存在进行中的候补单，暂不可重启或删除"
+                              : "删除任务"
                       }
                       className="h-7 w-7 text-muted-foreground hover:text-destructive"
                     >
@@ -417,51 +483,59 @@ export function TasksView() {
                 </div>
 
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 rounded-lg bg-surface-subtle/80 px-2.5 py-1.5 text-[11px] text-muted-foreground ring-1 ring-inset ring-border">
+                  <span>席别：{formatSeatListZh(seatPriorities)}</span>
                   <span>
-                    席别：{formatSeatListZh(task.config.seat_priorities)}
-                  </span>
-                  <span>
-                    乘车人：{task.config.passengers.map((p) => p.name).join("、")}
+                    乘车人：{taskPassengers.map((p) => p.name).join("、") || "--"}
                   </span>
                   {hasTimeWindow ? (
                     <span className="font-mono text-foreground">
-                      时段 {task.config.departure_time_start ?? "00:00"}–
-                      {task.config.departure_time_end ?? "23:59"}
+                      时段 {taskConfig.departure_time_start ?? "00:00"}–
+                      {taskConfig.departure_time_end ?? "23:59"}
                     </span>
                   ) : null}
-                  {task.config.train_types.length > 0 ? (
+                  {trainTypes.length > 0 ? (
                     <span className="font-mono text-foreground">
-                      车型 {task.config.train_types.join("/")}
+                      车型 {trainTypes.join("/")}
                     </span>
                   ) : null}
-                  {task.config.fallback_to_time_window ? (
+                  {fallbackToTimeWindow ? (
                     <span className="rounded bg-sky-500/12 px-1.5 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
                       兜底匹配 {queryPair}
                     </span>
                   ) : null}
-                  {task.config.watch_new_trains && task.config.auto_enroll_new_trains ? (
+                  {watchNewTrains && autoEnrollNewTrains ? (
                     <span>新临客 {queryPair}</span>
                   ) : null}
-                  {task.config.sale_start_at_ms !== null ? (
+                  {saleStartAtMs !== null ? (
                     <span className="font-mono text-primary">
-                      定时起售{" "}
-                      {formatBeijingShortDateTime(task.config.sale_start_at_ms)}{" "}
-                      (北京时间)
+                      定时起售 {formatBeijingShortDateTime(saleStartAtMs)} (北京时间)
                     </span>
                   ) : null}
-                  {task.config.partial_submit.enabled ? (
+                  {partialSubmitEnabled ? (
                     <span>
-                      部分提交≥{task.config.partial_submit.min_passengers}人
+                      部分提交≥{taskConfig.partial_submit?.min_passengers ?? 1}人
                     </span>
                   ) : null}
-                  {task.config.multi_station.enabled ? (
+                  {multiStationEnabled ? (
                     <span>
-                      买长乘短候选 {task.config.multi_station.extensions.map(
-                        (ext) => `${ext.from_station_name} → ${ext.to_station_name}`,
-                      ).join("、") || "无"}
+                      买长乘短候选{" "}
+                      {multiStationExtensions
+                        .map(
+                          (ext) =>
+                            `${ext.from_station_name} → ${ext.to_station_name}`,
+                        )
+                        .join("、") || "无"}
                     </span>
                   ) : null}
                 </div>
+
+                {waitingForWaitlistFallback && (task.attempts > 0 || task.last_message) ? (
+                  <div className="rounded-md bg-sky-500/[0.06] px-2.5 py-1.5 text-[11px] leading-relaxed text-sky-900 ring-1 ring-inset ring-sky-500/20 dark:bg-sky-500/10 dark:text-sky-200">
+                    {task.last_message && task.last_message.includes("候补")
+                      ? task.last_message
+                      : "已开启无票转候补，当前所选车次/席别暂未满足 12306 候补条件（未开放候补、席别未支持或候补名额已满），正持续余票监控并将在满足条件时自动转候补。"}
+                  </div>
+                ) : null}
 
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -490,7 +564,9 @@ export function TasksView() {
                     ) : null}
                   </div>
 
-                  {task.state === "LockedPendingPay" && task.last_order_no ? (
+                  {task.state === "LockedPendingPay" &&
+                  !hasUnknownEnum &&
+                  task.last_order_no ? (
                     <div className="flex items-center gap-1.5 shrink-0">
                       <Button
                         variant="outline"
@@ -581,11 +657,13 @@ export function TasksView() {
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
               {unpaidOrders.map((order) => {
                 const parsedAmount = order.total_price
-                  ? Number.parseFloat(order.total_price)
-                  : Number.NaN;
-                const amountYuan = Number.isFinite(parsedAmount)
-                  ? parsedAmount
-                  : null;
+                  ? parseStrictOptionalDecimal(order.total_price.trim(), {
+                      min: 0,
+                      max: 1_000_000,
+                      label: "订单金额",
+                    })
+                  : { ok: true, value: null };
+                const amountYuan = parsedAmount.ok ? parsedAmount.value : null;
                 return (
                   <div
                     key={order.order_no}
@@ -742,10 +820,13 @@ export function TasksView() {
                           {intent.train_code} {intent.train_date}
                         </td>
                         <td className="px-2.5 py-1.5">
-                          {SEAT_META[intent.seat_type]?.zh ?? intent.seat_type}
+                          {getSeatLabelZh(intent.seat_type)}
                         </td>
                         <td className="px-2.5 py-1.5">
-                          {intent.passenger_names.join("、")}
+                          {(Array.isArray(intent.passenger_names)
+                            ? intent.passenger_names
+                            : []
+                          ).join("、")}
                         </td>
                         <td className="px-2.5 py-1.5 text-muted-foreground">
                           {intent.reason ?? "--"}
@@ -803,10 +884,13 @@ export function TasksView() {
                         {intent.train_code} {intent.train_date}
                       </td>
                       <td className="px-2.5 py-1 whitespace-nowrap">
-                        {SEAT_META[intent.seat_type]?.zh ?? intent.seat_type}
+                        {getSeatLabelZh(intent.seat_type)}
                       </td>
                       <td className="px-2.5 py-1 max-w-[140px] truncate">
-                        {intent.passenger_names.join("、")}
+                        {(Array.isArray(intent.passenger_names)
+                          ? intent.passenger_names
+                          : []
+                        ).join("、")}
                       </td>
                       <td className="px-2.5 py-1 font-mono whitespace-nowrap">
                         {intent.order_no ?? "--"}

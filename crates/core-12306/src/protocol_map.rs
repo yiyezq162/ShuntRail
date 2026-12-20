@@ -9,7 +9,7 @@ use percent_encoding::percent_decode_str;
 use time::{Date, Time, macros::format_description};
 
 use crate::{
-    parser::{CST, train_date, valid_telecode},
+    parser::{CST, require_success_envelope, train_date, valid_telecode},
     today_cst_date,
 };
 
@@ -358,14 +358,43 @@ fn parse_inline_prices(raw: &str) -> (SeatPriceInventory, Option<f64>) {
     (prices, minimum)
 }
 
+#[allow(dead_code)]
 pub(crate) fn parse_fare_fen(reply: &serde_json::Value, seat: SeatType) -> Option<u64> {
+    parse_fare_fen_bound(reply, seat, None)
+}
+
+pub(crate) fn parse_fare_fen_bound(
+    reply: &serde_json::Value,
+    seat: SeatType,
+    context: Option<(&str, &str, &str, &str, &str)>,
+) -> Option<u64> {
     use SeatType::*;
-    if reply["status"].as_bool() != Some(true)
-        || reply
-            .get("httpstatus")
-            .is_some_and(|status| status.as_u64() != Some(200))
-    {
-        return None;
+    let data = require_success_envelope(
+        reply,
+        core_model::CoreError::InvalidData("铁路区间票价响应格式无效"),
+        "铁路接口拒绝区间票价查询",
+    )
+    .ok()?;
+    if let Some((train_no, from_stop, to_stop, boarding_date, train_code)) = context {
+        for (keys, expected) in [
+            (&["train_no", "trainNo"][..], train_no),
+            (&["from_station_no", "fromStationNo"][..], from_stop),
+            (&["to_station_no", "toStationNo"][..], to_stop),
+            (&["train_date", "trainDate"][..], boarding_date),
+            (
+                &["station_train_code", "stationTrainCode", "train_code"][..],
+                train_code,
+            ),
+        ] {
+            let values = keys
+                .iter()
+                .flat_map(|key| [reply.get(*key), data.get(*key)])
+                .flatten()
+                .collect::<Vec<_>>();
+            if values.is_empty() || values.iter().any(|value| value.as_str() != Some(expected)) {
+                return None;
+            }
+        }
     }
     let key = match seat {
         BusinessClass => "A9",
@@ -380,7 +409,7 @@ pub(crate) fn parse_fare_fen(reply: &serde_json::Value, seat: SeatType) -> Optio
             return None;
         }
     };
-    let raw = &reply["data"][key];
+    let raw = &data[key];
     let numeric;
     let value = match raw.as_str() {
         Some(value) => value.trim().trim_start_matches(['¥', '￥']).trim(),
@@ -440,11 +469,41 @@ pub fn parse_sale_start_at_ms(button_text: &str, reference_cst_date: &str) -> Op
         }
         label.push_str(text);
     }
-    let (hour, minute) = label
+    let label = label.trim().strip_suffix("起售")?.trim_end();
+    let reference = train_date(reference_cst_date).ok()?;
+    let mut sale_date = reference;
+    let groups: Vec<u32> = label
+        .split(|ch: char| !ch.is_ascii_digit())
+        .filter(|part| !part.is_empty())
+        .filter_map(|part| part.parse().ok())
+        .collect();
+    if label.contains('年') && label.contains('月') && label.contains('日') && groups.len() >= 3
+    {
+        sale_date = train_date(&format!(
+            "{:04}-{:02}-{:02}",
+            groups[0], groups[1], groups[2]
+        ))
+        .ok()?;
+    } else if label.contains('月') && label.contains('日') && groups.len() >= 2 {
+        sale_date = train_date(&format!(
+            "{:04}-{:02}-{:02}",
+            reference.year(),
+            groups[0],
+            groups[1]
+        ))
+        .ok()?;
+        if sale_date < reference {
+            sale_date = sale_date.checked_add(time::Duration::days(365))?;
+        }
+    }
+    let next_day = label.contains("次日");
+    let time_label = label
+        .split('日')
+        .next_back()
+        .unwrap_or(label)
         .trim()
-        .strip_suffix("起售")?
-        .trim_end()
-        .split_once('点')?;
+        .trim_start_matches("次日");
+    let (hour, minute) = time_label.split_once('点')?;
     let parse_part = |value: &str| {
         let value = value.trim();
         if value.is_empty() || value.len() > 2 || !value.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -458,10 +517,15 @@ pub fn parse_sale_start_at_ms(button_text: &str, reference_cst_date: &str) -> Op
     } else {
         parse_part(minute.trim().strip_suffix('分')?)?
     };
+    if hours > 23 {
+        return None;
+    }
+    if next_day {
+        sale_date = sale_date.checked_add(time::Duration::days(1))?;
+    }
     let time = Time::from_hms(hours, minutes, 0).ok()?;
     Some(
-        train_date(reference_cst_date)
-            .ok()?
+        sale_date
             .with_time(time)
             .assume_offset(CST)
             .unix_timestamp()
@@ -701,6 +765,77 @@ mod tests {
         ] {
             assert_eq!(parse_fare_fen(&body, SecondClass), None);
         }
+        let bound = json!({
+            "status": true,
+            "httpstatus": 200,
+            "data": {
+                "train_no": "24000G00010A",
+                "from_station_no": "01",
+                "to_station_no": "06",
+                "train_date": "2026-12-01",
+                "station_train_code": "G1",
+                "O": "¥150.50"
+            }
+        });
+        assert_eq!(
+            parse_fare_fen_bound(
+                &bound,
+                SecondClass,
+                Some(("24000G00010A", "01", "06", "2026-12-01", "G1"))
+            ),
+            Some(15_050)
+        );
+        let mut wrong = bound.clone();
+        wrong["data"]["train_date"] = json!("2026-12-02");
+        assert_eq!(
+            parse_fare_fen_bound(
+                &wrong,
+                SecondClass,
+                Some(("24000G00010A", "01", "06", "2026-12-01", "G1"))
+            ),
+            None
+        );
+        let mut malformed = bound;
+        malformed["data"]["train_no"] = json!(24000);
+        assert_eq!(
+            parse_fare_fen_bound(
+                &malformed,
+                SecondClass,
+                Some(("24000G00010A", "01", "06", "2026-12-01", "G1"))
+            ),
+            None
+        );
+        let complete = json!({
+            "status": true,
+            "httpstatus": 200,
+            "data": {
+                "train_no": "24000G00010A",
+                "from_station_no": "01",
+                "to_station_no": "06",
+                "train_date": "2026-12-01",
+                "station_train_code": "G1",
+                "O": "¥150.50"
+            }
+        });
+        for field in [
+            "train_no",
+            "from_station_no",
+            "to_station_no",
+            "train_date",
+            "station_train_code",
+        ] {
+            let mut missing = complete.clone();
+            missing["data"].as_object_mut().unwrap().remove(field);
+            assert_eq!(
+                parse_fare_fen_bound(
+                    &missing,
+                    SecondClass,
+                    Some(("24000G00010A", "01", "06", "2026-12-01", "G1"))
+                ),
+                None,
+                "missing bound field {field} must be rejected"
+            );
+        }
     }
 
     #[test]
@@ -751,5 +886,13 @@ mod tests {
         for label in ["24点起售", "10点60分起售", "10点起售后", "预订"] {
             assert_eq!(parse_sale_start_at_ms(label, "2026-12-01"), None);
         }
+        assert_eq!(
+            parse_sale_start_at_ms("2026年12月02日 8点起售", "2026-12-01"),
+            Some(datetime!(2026-12-02 00:00 UTC).unix_timestamp() * 1000)
+        );
+        assert_eq!(
+            parse_sale_start_at_ms("次日0点起售", "2026-12-01"),
+            Some(datetime!(2026-12-01 16:00 UTC).unix_timestamp() * 1000)
+        );
     }
 }

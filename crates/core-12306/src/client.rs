@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex as StdMutex, RwLock},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -24,7 +24,7 @@ use crate::{
     extract_c_left_ticket_url, parse_station_name_js,
     parser::{
         cst_datetime, normalize_train_stop_date, parse_left_ticket_response_on, parse_train_stops,
-        train_date, valid_telecode,
+        require_success_envelope, train_date, valid_telecode,
     },
     today_cst_date, validate_not_past_date,
 };
@@ -47,6 +47,17 @@ const FALLBACK_PATHS: [&str; 3] = [
     "/otn/leftTicket/queryZ",
 ];
 const BEYOND_PRESALE: &str = "该日期尚未进入 12306 15 天预售期，暂不可查询当天余票（可加载最近已开售日车次作参考并预约定时抢票）";
+const DISCOVERY_BACKOFF: Duration = Duration::from_secs(2);
+const FARE_SUCCESS_CACHE_TTL: Duration = Duration::from_secs(3);
+const FARE_FAILURE_CACHE_TTL: Duration = Duration::from_millis(500);
+type FareKey = (String, String, String, String, SeatType, String);
+type FareResult = Result<u64, CoreError>;
+type FareEntry = Arc<Mutex<Option<(Instant, FareResult)>>>;
+
+struct QueryPathState {
+    path: Option<String>,
+    retry_after: Option<Instant>,
+}
 
 fn is_beyond_presale_window(date: &str, today_cst: &str) -> bool {
     match (train_date(date), train_date(today_cst)) {
@@ -64,7 +75,8 @@ pub struct Client12306 {
     base: Url,
     fixed_today_cst: Option<String>,
     wall_clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
-    query_path: Arc<Mutex<Option<String>>>,
+    query_path: Arc<Mutex<QueryPathState>>,
+    fare_cache: Arc<StdMutex<HashMap<FareKey, FareEntry>>>,
 }
 
 impl Client12306 {
@@ -77,7 +89,11 @@ impl Client12306 {
             fixed_today_cst: None,
             wall_clock: None,
             base: Url::parse(BASE).expect("valid official base URL"),
-            query_path: Arc::new(Mutex::new(None)),
+            query_path: Arc::new(Mutex::new(QueryPathState {
+                path: None,
+                retry_after: None,
+            })),
+            fare_cache: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -91,6 +107,7 @@ impl Client12306 {
             wall_clock: self.wall_clock.clone(),
             base: self.base.clone(),
             query_path: self.query_path.clone(),
+            fare_cache: self.fare_cache.clone(),
         }
     }
 
@@ -99,8 +116,12 @@ impl Client12306 {
             .ok()
             .filter(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
             .ok_or(CoreError::InvalidInput("Invalid 12306 endpoint base URL"))?;
-        self.query_path = Arc::new(Mutex::new(None));
+        self.query_path = Arc::new(Mutex::new(QueryPathState {
+            path: None,
+            retry_after: None,
+        }));
         self.passenger_cache = Default::default();
+        self.fare_cache = Arc::new(StdMutex::new(HashMap::new()));
         self.cdn = None;
         Ok(self)
     }
@@ -177,12 +198,19 @@ impl Client12306 {
     }
 
     pub async fn cached_query_path(&self) -> Option<String> {
-        self.query_path.lock().await.clone()
+        self.query_path.lock().await.path.clone()
     }
 
     pub async fn discover_query_path(&self) -> String {
-        if let Some(path) = self.cached_query_path().await {
+        let mut state = self.query_path.lock().await;
+        if let Some(path) = state.path.clone() {
             return path;
+        }
+        if state
+            .retry_after
+            .is_some_and(|until| until > Instant::now())
+        {
+            return FALLBACK_PATHS[0].to_owned();
         }
         if let Ok(response) = self
             .send(
@@ -193,10 +221,14 @@ impl Client12306 {
             && let Ok(html) = response.text().await
             && let Some(path) = extract_c_left_ticket_url(&html)
         {
-            return self.query_path.lock().await.get_or_insert(path).clone();
+            state.retry_after = None;
+            state.path = Some(path.clone());
+            return path;
         }
-        self.cached_query_path()
-            .await
+        state.retry_after = Some(Instant::now() + DISCOVERY_BACKOFF);
+        state
+            .path
+            .clone()
             .unwrap_or_else(|| FALLBACK_PATHS[0].to_owned())
     }
 
@@ -229,8 +261,27 @@ impl Client12306 {
         }
 
         let started = Instant::now();
-        let discovered = self.discover_query_path().await;
-        let mut check_presale_redirect = is_beyond_presale_window(&params.train_date, &today);
+        // A cold query must not wait for the HTML discovery request. Use the
+        // last known path or the stable fallback immediately, while one
+        // background discovery is shared by concurrent callers.
+        let beyond_presale = is_beyond_presale_window(&params.train_date, &today);
+        let cached = self.cached_query_path().await;
+        let discovered = if beyond_presale && cached.is_none() {
+            self.discover_query_path().await
+        } else {
+            cached
+                .clone()
+                .unwrap_or_else(|| FALLBACK_PATHS[0].to_owned())
+        };
+        let discovery = if cached.is_none() && !beyond_presale {
+            let client = self.clone();
+            Some(tokio::spawn(
+                async move { client.discover_query_path().await },
+            ))
+        } else {
+            None
+        };
+        let mut check_presale_redirect = beyond_presale;
         if let Some(pool) = &self.cdn
             && let Some(node) = pool.select_read_node()
             && let Some(http) = node.client_for(&self.base)
@@ -244,6 +295,11 @@ impl Client12306 {
                 );
                 pool.report_query_result(node.ip, feedback);
                 if let Ok((trains, server_time_ms, _)) = response {
+                    if discovery.is_none() || !FALLBACK_PATHS.contains(&discovered.as_str()) {
+                        let mut state = self.query_path.lock().await;
+                        state.path = Some(discovered.clone());
+                        state.retry_after = None;
+                    }
                     return Ok(TicketQueryResult {
                         trains,
                         query_path: discovered,
@@ -267,7 +323,11 @@ impl Client12306 {
             let check_presale = std::mem::take(&mut check_presale_redirect);
             match self.query_path_acquired(&self.http, path, params).await {
                 Ok((trains, server_time_ms, _)) => {
-                    *self.query_path.lock().await = Some(path.to_owned());
+                    if discovery.is_none() || !FALLBACK_PATHS.contains(&path) {
+                        let mut state = self.query_path.lock().await;
+                        state.path = Some(path.to_owned());
+                        state.retry_after = None;
+                    }
                     return Ok(TicketQueryResult {
                         trains,
                         query_path: path.to_owned(),
@@ -288,9 +348,39 @@ impl Client12306 {
             }
         }
 
-        let mut cached = self.query_path.lock().await;
-        if cached.as_deref() == Some(&discovered) {
-            *cached = None;
+        let discovered_path = if let Some(discovery) = discovery {
+            discovery.await.ok()
+        } else {
+            None
+        };
+        let mut state = self.query_path.lock().await;
+        if state.path.as_deref() == Some(&discovered)
+            && discovered_path.as_deref() != Some(discovered.as_str())
+        {
+            state.path = None;
+            state.retry_after = Some(Instant::now() + DISCOVERY_BACKOFF);
+        }
+        if let Some(path) = discovered_path
+            .filter(|path| path != &discovered)
+            .filter(|path| !FALLBACK_PATHS.contains(&path.as_str()))
+        {
+            drop(state);
+            self.acquire().await;
+            match self.query_path_acquired(&self.http, &path, params).await {
+                Ok((trains, server_time_ms, _)) => {
+                    let mut state = self.query_path.lock().await;
+                    state.path = Some(path.clone());
+                    state.retry_after = None;
+                    return Ok(TicketQueryResult {
+                        trains,
+                        query_path: path,
+                        elapsed_ms: elapsed_ms(started),
+                        server_time_ms,
+                        is_sample: false,
+                    });
+                }
+                Err(error) => return Err(error),
+            }
         }
         Err(last_error)
     }
@@ -304,6 +394,32 @@ impl Client12306 {
         seat: SeatType,
         train_code: &str,
     ) -> Result<u64, CoreError> {
+        let key = (
+            train_no.to_owned(),
+            from_stop.to_owned(),
+            to_stop.to_owned(),
+            boarding_date.to_owned(),
+            seat,
+            train_code.to_owned(),
+        );
+        let entry = {
+            let mut cache = self.fare_cache.lock().expect("fare cache lock");
+            cache
+                .entry(key)
+                .or_insert_with(|| Arc::new(Mutex::new(None)))
+                .clone()
+        };
+        let mut current = entry.lock().await;
+        if let Some((created, result)) = current.as_ref()
+            && created.elapsed()
+                < if result.is_ok() {
+                    FARE_SUCCESS_CACHE_TTL
+                } else {
+                    FARE_FAILURE_CACHE_TTL
+                }
+        {
+            return result.clone();
+        }
         let operation = "查询铁路区间票价";
         let mut url = self.url("/otn/leftTicket/queryTicketPrice");
         url.query_pairs_mut()
@@ -315,11 +431,24 @@ impl Client12306 {
                 crate::protocol_map::to_submit_code(seat, train_code),
             )
             .append_pair("train_date", boarding_date);
-        let body = self
+        let body = match self
             .booking_json(self.xhr(self.http.get(url), LEFT_TICKET_INIT), operation)
-            .await?;
-        crate::protocol_map::parse_fare_fen(&body, seat)
-            .ok_or(CoreError::InvalidData("铁路未提供可确认的区间票价"))
+            .await
+        {
+            Ok(body) => body,
+            Err(error) => {
+                *current = Some((Instant::now(), Err(error.clone())));
+                return Err(error);
+            }
+        };
+        let result = crate::protocol_map::parse_fare_fen_bound(
+            &body,
+            seat,
+            Some((train_no, from_stop, to_stop, boarding_date, train_code)),
+        )
+        .ok_or(CoreError::InvalidData("铁路未提供可确认的区间票价"));
+        *current = Some((Instant::now(), result.clone()));
+        result
     }
 
     pub async fn query_train_stops(
@@ -728,19 +857,16 @@ async fn parse_check_user(response: Response) -> Result<bool, CoreError> {
 }
 
 async fn check_user_data(response: Response) -> Result<Value, CoreError> {
-    let mut body = response
+    let body = response
         .json::<Value>()
         .await
         .map_err(|_| CoreError::InvalidData("Session check did not return valid JSON"))?;
-    if body
-        .get("status")
-        .is_some_and(|status| status.as_bool() != Some(true))
-    {
-        return Err(CoreError::InvalidData(
-            "12306 did not confirm the session check",
-        ));
-    }
-    Ok(body["data"].take())
+    require_success_envelope(
+        &body,
+        CoreError::InvalidData("12306 did not confirm the session check"),
+        "12306 拒绝会话检查",
+    )
+    .cloned()
 }
 
 fn response_date_ms(response: &Response) -> Option<i64> {
@@ -913,6 +1039,78 @@ mod tests {
             *endpoints.lock().unwrap(),
             ["queryG", "query", "queryA", "queryZ", "queryZ"]
         );
+    }
+
+    #[tokio::test]
+    async fn concurrent_endpoint_discovery_is_single_flight() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let routes = Router::new().route(
+            LEFT_TICKET_INIT,
+            get(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    "var CLeftTicketUrl = 'leftTicket/queryG';"
+                }
+            }),
+        );
+        let client = fixture_client(routes).await;
+        let tasks = (0..10)
+            .map(|_| {
+                let client = client.clone();
+                tokio::spawn(async move { client.discover_query_path().await })
+            })
+            .collect::<Vec<_>>();
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), "/otn/leftTicket/queryG");
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn fare_queries_share_a_short_context_bound_cache() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let routes = Router::new().route(
+            "/otn/leftTicket/queryTicketPrice",
+            get(move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+                async {
+                    Json(json!({
+                        "status": true,
+                        "httpstatus": 200,
+                        "data": {
+                            "train_no": "24000G00010A",
+                            "from_station_no": "01",
+                            "to_station_no": "06",
+                            "train_date": "2026-12-01",
+                            "station_train_code": "G1",
+                            "O": "¥150.50"
+                        }
+                    }))
+                }
+            }),
+        );
+        let client = fixture_client(routes).await;
+        for _ in 0..2 {
+            assert_eq!(
+                client
+                    .query_ticket_fare_fen(
+                        "24000G00010A",
+                        "01",
+                        "06",
+                        "2026-12-01",
+                        SeatType::SecondClass,
+                        "G1",
+                    )
+                    .await
+                    .unwrap(),
+                15_050
+            );
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

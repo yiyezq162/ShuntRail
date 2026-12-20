@@ -126,6 +126,10 @@ impl Storage {
                 .execute_batch("ALTER TABLE tasks ADD COLUMN last_waitlist_success_rate TEXT;")?;
             transaction.execute("INSERT INTO schema_migrations VALUES (7, ?1)", [applied_at])?;
         }
+        if version < 8 {
+            transaction.execute_batch(include_str!("migration_v8.sql"))?;
+            transaction.execute("INSERT INTO schema_migrations VALUES (8, ?1)", [applied_at])?;
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -327,7 +331,7 @@ mod tests {
         assert_eq!(pragma("PRAGMA synchronous"), 1);
         assert_eq!(pragma("PRAGMA foreign_keys"), 1);
         assert_eq!(pragma("PRAGMA busy_timeout"), 5000);
-        let applied_at = pragma("SELECT applied_at FROM schema_migrations WHERE version = 7");
+        let applied_at = pragma("SELECT applied_at FROM schema_migrations WHERE version = 8");
         db.set_kv("persisted", &json!("yes"), 30).unwrap();
         drop(db);
 
@@ -341,12 +345,12 @@ mod tests {
         let reopened_at: i64 = db
             .connection
             .query_row(
-                "SELECT applied_at FROM schema_migrations WHERE version = 7",
+                "SELECT applied_at FROM schema_migrations WHERE version = 8",
                 [],
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(version_count, 7);
+        assert_eq!(version_count, 8);
         assert_eq!(reopened_at, applied_at);
         assert_eq!(db.get_kv("persisted").unwrap(), Some(json!("yes")));
     }
@@ -382,7 +386,7 @@ mod tests {
                     row.get(0)
                 })
                 .unwrap();
-            assert_eq!(version, 7);
+            assert_eq!(version, 8);
         }
     }
 
@@ -1243,10 +1247,18 @@ impl Storage {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "UPDATE payment_attempts SET status='Verified' WHERE account_id=?1 AND order_no=?2",
+        let changed = tx.execute(
+            "UPDATE payment_attempts SET status='Verified'
+             WHERE account_id=?1 AND order_no=?2
+               AND status IN ('Observed','Submitted','Verified','Cancelled')",
             params![account, order_no],
         )?;
+        // A legacy/manual order may have no local attempt row. Its confirmed
+        // intent is still sufficient for a positive railway result, while a
+        // payment-only lookup with no row remains a conflict.
+        if changed != 1 && intent.is_none() {
+            return Err(StorageError::Conflict("缺少支付提交记录，无法确认支付结果"));
+        }
         let mut updated_task = None;
         if let Some(mut intent) = intent {
             if let Some(mut task) = get_task(&tx, &intent.task_id)?
@@ -1276,6 +1288,32 @@ impl Storage {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_intent = read_intents(
+            &tx,
+            "SELECT payload_json FROM order_intents
+             WHERE id=?1 AND account_id=?2 AND order_no=?3 AND status='ConfirmedOrder'",
+            params![intent.id, intent.account_id, intent.order_no],
+        )?
+        .pop()
+        .ok_or(StorageError::Conflict("下单记录已变化，请重新核对"))?;
+        if current_intent != intent {
+            return Err(StorageError::Conflict("下单记录已变化，请重新核对"));
+        }
+        let payment_status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM payment_attempts WHERE account_id=?1 AND order_no=?2",
+                params![intent.account_id, intent.order_no],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if payment_status.as_deref() == Some("Verified") {
+            return Err(StorageError::Conflict("订单已有支付成功记录，请人工核对"));
+        }
+        tx.execute(
+            "UPDATE payment_attempts SET status='Cancelled'
+             WHERE account_id=?1 AND order_no=?2 AND status IN ('Observed','Submitted')",
+            params![intent.account_id, intent.order_no],
+        )?;
         let mut task = get_task(&tx, &intent.task_id)?.filter(|task| {
             task.state == TaskState::LockedPendingPay && task.last_order_no == intent.order_no
         });
@@ -1357,5 +1395,21 @@ mod payment_tests {
                 .as_deref(),
             Some("Observed")
         );
+        first
+            .connection
+            .execute(
+                "UPDATE payment_attempts SET status='Cancelled'
+                 WHERE account_id='default' AND order_no='E-FIRST'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            first
+                .payment_status("default", "E-FIRST")
+                .unwrap()
+                .as_deref(),
+            Some("Cancelled")
+        );
+        assert_eq!(first.payment_spent_minor("default", "task").unwrap(), 0);
     }
 }

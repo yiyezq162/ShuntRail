@@ -333,7 +333,7 @@ impl NotifyDispatcher {
 }
 
 fn http_url(raw: &str) -> Result<Url, String> {
-    Url::parse(raw)
+    let parsed = Url::parse(raw)
         .ok()
         .filter(|parsed| {
             matches!(parsed.scheme(), "http" | "https")
@@ -341,7 +341,15 @@ fn http_url(raw: &str) -> Result<Url, String> {
                 && parsed.username().is_empty()
                 && parsed.password().is_none()
         })
-        .ok_or_else(|| "通知渠道地址无效".into())
+        .ok_or_else(|| "通知渠道地址无效".to_owned())?;
+    if parsed.scheme() == "http"
+        && !parsed
+            .host_str()
+            .is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1"))
+    {
+        return Err("通知渠道必须使用 HTTPS，HTTP 仅允许 loopback 测试地址".into());
+    }
+    Ok(parsed)
 }
 
 fn append_segment(mut url: Url, value: &str) -> Result<Url, String> {
@@ -417,6 +425,17 @@ mod tests {
     };
 
     use super::*;
+
+    #[test]
+    fn notification_http_requires_tls_except_explicit_loopback_fixtures() {
+        assert!(http_url("https://notify.example.test/hook").is_ok());
+        assert!(http_url("http://127.0.0.1:18080/hook").is_ok());
+        assert!(http_url("http://localhost/hook").is_ok());
+        assert!(http_url("http://[::1]:18080/hook").is_ok());
+        let error = http_url("http://notify.example.test/hook").unwrap_err();
+        assert!(error.contains("HTTPS"));
+        assert!(!error.contains("notify.example.test"));
+    }
 
     fn event(kind: NotifyEventKind) -> NotifyEvent {
         NotifyEvent {

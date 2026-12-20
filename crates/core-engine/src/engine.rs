@@ -40,8 +40,12 @@ use crate::{
     storage::{ACCOUNT_PAUSED, BeginConfirm, WAITLIST_INTENT},
 };
 
-const CREDENTIAL_MAX_AGE_MS: i64 = 15 * 60 * 1000;
+const CREDENTIAL_MAX_AGE_MS: i64 = 12 * 60 * 1000;
 const WAITING_FOR_SALE: &str = "等待起售时间到达…";
+
+fn passenger_credentials_within_margin(fetched_at_ms: i64, now_ms: i64) -> bool {
+    (0..CREDENTIAL_MAX_AGE_MS).contains(&now_ms.saturating_sub(fetched_at_ms))
+}
 
 pub struct EngineOptions {
     pub request_spacing: Duration,
@@ -482,8 +486,7 @@ impl BookingEngine {
             return Err(StorageError::Conflict("铁路登录态已变化，请重新登录"));
         }
         let fresh = current.fetched_at_ms.is_some_and(|fetched| {
-            (0..CREDENTIAL_MAX_AGE_MS)
-                .contains(&session.client.wall_time_ms().saturating_sub(fetched))
+            passenger_credentials_within_margin(fetched, session.client.wall_time_ms())
         });
         Ok((!require_fresh || fresh) && session.client.has_passenger_credentials(passengers))
     }
@@ -920,7 +923,9 @@ impl BookingEngine {
                 .await?;
             let context = client.init_dc(train).await?;
             let capabilities = client.check_order_info(&passengers, &context).await?;
-            let queue = client.get_queue_count(train, &passengers, &context).await?;
+            let queue = client
+                .get_queue_count(train, &passengers, &context, task.config.purpose_code)
+                .await?;
             Ok::<_, CoreError>((passengers, context, capabilities, queue))
         };
         let Some(prepared) = cancellable(cancel, prepare).await else {
@@ -1002,6 +1007,7 @@ impl BookingEngine {
             &queue,
             &capabilities,
             &task.config.seat_preference,
+            task.config.purpose_code,
         );
         match cancellable(cancel, confirmation).await {
             Some(Ok(ConfirmQueueOutcome::Accepted)) => {
@@ -1766,4 +1772,26 @@ fn validate_config(config: &TaskConfig, today: &str) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::{CREDENTIAL_MAX_AGE_MS, passenger_credentials_within_margin};
+
+    #[test]
+    fn credentials_refresh_before_the_t_minus_180_window_expires() {
+        let now = 1_800_000_000_000_i64;
+        assert!(passenger_credentials_within_margin(
+            now - (CREDENTIAL_MAX_AGE_MS - 1),
+            now
+        ));
+        assert!(!passenger_credentials_within_margin(
+            now - 14 * 60 * 1000,
+            now
+        ));
+        assert!(!passenger_credentials_within_margin(
+            now - CREDENTIAL_MAX_AGE_MS,
+            now
+        ));
+    }
 }

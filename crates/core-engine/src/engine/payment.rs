@@ -66,14 +66,14 @@ impl BookingEngine {
         credentials_ready: bool,
         automatic: bool,
     ) -> std::result::Result<AuthorizedPayment, String> {
-        let account = self
-            .active_account_id()
-            .map_err(|error| error.to_string())?;
+        let session = self.session();
+        let account = session
+            .active_account()
+            .map_err(|error| error.to_string())?
+            .to_owned();
         if target.account_id != account || target.order_no.trim().is_empty() {
             return Err("订单账号与当前登录账号不一致，或订单号为空".into());
         }
-        let account_guard = self.account_lock(&account).lock_owned().await;
-        let session = self.session();
         session
             .require_account(&account)
             .map_err(|error| error.to_string())?;
@@ -82,6 +82,10 @@ impl BookingEngine {
             .query_unpaid_orders()
             .await
             .map_err(|_| "无法获取铁路未支付订单，请确认登录态")?;
+        // Do not hold the account mutex over the railway request. Re-check the
+        // session after taking it so an account switch during the request fails
+        // closed before the local payment reservation is written.
+        let account_guard = self.account_lock(&account).lock_owned().await;
         let mut matching = orders
             .iter()
             .filter(|order| order.order_no == target.order_no);
@@ -213,12 +217,14 @@ impl BookingEngine {
         &self,
         order_no: &str,
     ) -> std::result::Result<PostPayCheckOutcome, String> {
+        if order_no.trim().is_empty() {
+            return Err("订单号为空，无法核对支付结果".into());
+        }
         let session = self.session();
         let account = session
             .active_account()
             .map_err(|error| error.to_string())?
             .to_owned();
-        let _account_guard = self.account_lock(&account).lock_owned().await;
         {
             let storage = self.storage.lock().expect("storage lock");
             if storage
@@ -233,6 +239,9 @@ impl BookingEngine {
                 return Err("未找到可核对的本机订单记录".into());
             }
         }
+
+        // The account mutex protects the final local transition. It must not
+        // be held while waiting for either railway query.
         let unpaid = session
             .client
             .query_unpaid_orders()
@@ -242,8 +251,28 @@ impl BookingEngine {
         let history = if still_unpaid {
             None
         } else {
-            session.client.query_completed_order_lookup().await.ok()
+            match session.client.query_reconciliation_order_history().await {
+                Ok(history) => Some(history),
+                Err(_) => {
+                    let _account_guard = self.account_lock(&account).lock_owned().await;
+                    let current = self.session.lock().expect("engine session lock");
+                    if current.revision != session.revision
+                        || current.require_account(&account).is_err()
+                    {
+                        return Err(SESSION_CHANGED.into());
+                    }
+                    return Ok(PostPayCheckOutcome {
+                        order_no: order_no.to_owned(),
+                        status: "needs_review".into(),
+                        confirmed_paid: false,
+                        still_unpaid: false,
+                        message: "铁路历史订单核对失败，订单结果未知，请人工核对".into(),
+                    });
+                }
+            }
         };
+
+        let _account_guard = self.account_lock(&account).lock_owned().await;
         let (status, message, task) = {
             let current = self.session.lock().expect("engine session lock");
             if current.revision != session.revision || current.require_account(&account).is_err() {
@@ -253,24 +282,30 @@ impl BookingEngine {
             let intent = storage
                 .confirmed_normal_order(&account, order_no)
                 .map_err(|error| error.to_string())?;
-            let history = history.filter(|orders| {
-                !intent
-                    .as_ref()
-                    .is_some_and(|intent| orders.seat_conflicts(order_no, intent.seat_type))
-            });
             if still_unpaid {
                 ("still_unpaid", "订单仍在铁路未支付列表中", None)
-            } else if history
-                .as_ref()
-                .is_some_and(|history| history.paid.iter().any(|number| number == order_no))
-            {
+            } else if history.as_ref().is_some_and(|history| {
+                history.complete
+                    && history.paid.iter().any(|order| {
+                        order.order_no == order_no
+                            && intent.as_ref().is_none_or(|intent| {
+                                order.seat_type_name == intent.seat_type.display_name_zh()
+                            })
+                    })
+            }) {
                 let task = storage
                     .complete_payment(&account, order_no, intent, VERIFIED)
                     .map_err(|error| error.to_string())?;
                 ("paid_confirmed", VERIFIED, task)
-            } else if history
-                .is_some_and(|history| history.cancelled.iter().any(|number| number == order_no))
-            {
+            } else if history.as_ref().is_some_and(|history| {
+                history.complete
+                    && history.cancelled.iter().any(|order| {
+                        order.order_no == order_no
+                            && intent.as_ref().is_none_or(|intent| {
+                                order.seat_type_name == intent.seat_type.display_name_zh()
+                            })
+                    })
+            }) {
                 let task = intent
                     .map(|intent| storage.cancel_normal_order(intent, CANCELLED, CANCELLED))
                     .transpose()
@@ -280,6 +315,12 @@ impl BookingEngine {
                     "cancelled_on_12306",
                     "已确认该订单在 12306 取消，已解除任务锁单状态",
                     task,
+                )
+            } else if history.as_ref().is_some_and(|history| !history.complete) {
+                (
+                    "needs_review",
+                    "铁路历史订单核对范围不完整，订单结果未知，请人工核对",
+                    None,
                 )
             } else {
                 (
@@ -309,10 +350,12 @@ impl BookingEngine {
         const UNMATCHED: StorageError = StorageError::Conflict("此订单与当前任务的锁单记录不匹配");
         const PAID: &str = "该订单在 12306 已显示支付成功，已更新为已完成";
 
+        if task_id.trim().is_empty() || order_no.trim().is_empty() {
+            return Err(UNMATCHED);
+        }
         let session = self.session();
         let account = session.active_account()?.to_owned();
-        let _account_guard = self.account_lock(&account).lock_owned().await;
-        let intent = {
+        {
             let storage = self.storage.lock().expect("storage lock");
             let task = required_task(&storage, task_id)?;
             if task.config.account_id != account
@@ -324,8 +367,10 @@ impl BookingEngine {
             storage
                 .confirmed_normal_order(&account, order_no)?
                 .filter(|intent| intent.task_id == task_id)
-                .ok_or(UNMATCHED)?
-        };
+                .ok_or(UNMATCHED)?;
+        }
+
+        // Do not hold session_update/account locks over the railway requests.
         let unpaid =
             session.client.query_unpaid_orders().await.map_err(|_| {
                 StorageError::Conflict("无法核对 12306 未支付订单，请确认登录态后重试")
@@ -335,23 +380,41 @@ impl BookingEngine {
                 "该订单仍在 12306 未支付列表中，请先在 12306 取消后再关闭",
             ));
         }
-        let history = session.client.query_completed_order_lookup().await;
-        if history
-            .as_ref()
-            .is_ok_and(|orders| orders.seat_conflicts(order_no, intent.seat_type))
-        {
+        let history = session
+            .client
+            .query_reconciliation_order_history()
+            .await
+            .map_err(|_| StorageError::Conflict("无法核对 12306 历史订单，结果未知，请人工核对"))?;
+        if !history.complete {
             return Err(StorageError::Conflict(
-                "铁路历史订单席别与下单记录不符，请人工核对",
+                "铁路历史订单核对范围不完整，结果未知，请人工核对",
             ));
         }
-        let positively_paid =
-            history.is_ok_and(|orders| orders.paid.iter().any(|number| number == order_no));
+
+        let _account_guard = self.account_lock(&account).lock_owned().await;
         let (already_paid, task) = {
             let current = self.session.lock().expect("engine session lock");
             if current.revision != session.revision || current.require_account(&account).is_err() {
                 return Err(StorageError::Conflict(SESSION_CHANGED));
             }
             let mut storage = self.storage.lock().expect("storage lock");
+            let intent = storage
+                .confirmed_normal_order(&account, order_no)?
+                .filter(|intent| intent.task_id == task_id)
+                .ok_or(UNMATCHED)?;
+            let positively_paid = history.paid.iter().any(|order| {
+                order.order_no == order_no
+                    && order.seat_type_name == intent.seat_type.display_name_zh()
+            });
+            let positively_cancelled = history.cancelled.iter().any(|order| {
+                order.order_no == order_no
+                    && order.seat_type_name == intent.seat_type.display_name_zh()
+            });
+            if !positively_paid && !positively_cancelled {
+                return Err(StorageError::Conflict(
+                    "铁路历史订单未明确显示已取消，结果未知，请人工核对",
+                ));
+            }
             if positively_paid
                 || storage.payment_status(&account, order_no)?.as_deref() == Some("Verified")
             {

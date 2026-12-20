@@ -16,7 +16,8 @@ type QueryKey = (u64, TicketQueryParams);
 
 pub struct RequestBudget {
     min_spacing: Duration,
-    timing: Mutex<Timing>,
+    timing: Arc<Mutex<Timing>>,
+    probe_timing: Arc<Mutex<Timing>>,
     queries: Mutex<HashMap<QueryKey, QueryEntry>>,
 }
 
@@ -29,12 +30,23 @@ impl RequestBudget {
     pub fn new(min_spacing: Duration) -> Self {
         Self {
             min_spacing,
-            timing: Mutex::new(Timing {
+            timing: Arc::new(Mutex::new(Timing {
                 next: Instant::now(),
                 throttles: 0,
-            }),
+            })),
+            probe_timing: Arc::new(Mutex::new(Timing {
+                next: Instant::now(),
+                throttles: 0,
+            })),
             queries: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn probe_gate(&self) -> Arc<dyn RequestGate> {
+        Arc::new(ProbeBudget {
+            min_spacing: self.min_spacing,
+            timing: self.probe_timing.clone(),
+        })
     }
 
     pub async fn query(
@@ -74,29 +86,62 @@ impl RequestGate for RequestBudget {
     fn acquire(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
         Box::pin(async move {
             loop {
-                let delay = {
-                    let mut timing = self.timing.lock().expect("request budget lock");
-                    let now = Instant::now();
-                    if now >= timing.next {
-                        timing.next = now + self.min_spacing;
-                        return;
-                    }
-                    timing.next.saturating_duration_since(now)
-                };
+                let delay = { next_delay(&self.timing, self.min_spacing) };
+                if delay.is_zero() {
+                    return;
+                }
                 tokio::time::sleep(delay).await;
             }
         })
     }
 
     fn observe(&self, status: u16) {
-        let mut timing = self.timing.lock().expect("request budget lock");
-        if matches!(status, 403 | 429) {
-            timing.throttles = (timing.throttles + 1).min(5);
-            let backoff = Duration::from_millis(250 * (1 << timing.throttles));
-            timing.next = timing.next.max(Instant::now() + backoff);
-        } else if (200..300).contains(&status) {
-            timing.throttles = timing.throttles.saturating_sub(1);
-        }
+        observe_status(&self.timing, status);
+    }
+}
+
+struct ProbeBudget {
+    min_spacing: Duration,
+    timing: Arc<Mutex<Timing>>,
+}
+
+impl RequestGate for ProbeBudget {
+    fn acquire(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            loop {
+                let delay = next_delay(&self.timing, self.min_spacing);
+                if delay.is_zero() {
+                    return;
+                }
+                tokio::time::sleep(delay).await;
+            }
+        })
+    }
+
+    fn observe(&self, status: u16) {
+        observe_status(&self.timing, status);
+    }
+}
+
+fn next_delay(timing: &Arc<Mutex<Timing>>, min_spacing: Duration) -> Duration {
+    let mut timing = timing.lock().expect("request budget lock");
+    let now = Instant::now();
+    if now >= timing.next {
+        timing.next = now + min_spacing;
+        Duration::ZERO
+    } else {
+        timing.next.saturating_duration_since(now)
+    }
+}
+
+fn observe_status(timing: &Arc<Mutex<Timing>>, status: u16) {
+    let mut timing = timing.lock().expect("request budget lock");
+    if matches!(status, 403 | 429) {
+        timing.throttles = (timing.throttles + 1).min(5);
+        let backoff = Duration::from_millis(250 * (1 << timing.throttles));
+        timing.next = timing.next.max(Instant::now() + backoff);
+    } else if (200..300).contains(&status) {
+        timing.throttles = timing.throttles.saturating_sub(1);
     }
 }
 
@@ -119,5 +164,15 @@ mod tests {
             assert!((250..=300).contains(&jittered_delay(250, 50).as_millis()));
         }
         assert_eq!(jittered_delay(250, 0), Duration::from_millis(250));
+    }
+
+    #[test]
+    fn probe_throttling_does_not_extend_the_booking_lane() {
+        let budget = RequestBudget::new(Duration::from_millis(100));
+        let booking_before = budget.timing.lock().unwrap().next;
+        let probe = budget.probe_gate();
+        probe.observe(429);
+        assert_eq!(budget.timing.lock().unwrap().next, booking_before);
+        assert!(budget.probe_timing.lock().unwrap().next > booking_before);
     }
 }

@@ -202,14 +202,8 @@ pub(crate) fn normalize_train_stop_date(value: &str) -> Result<String, CoreError
 
 pub(crate) fn parse_train_stops(body: &Value) -> Result<Vec<TrainStop>, CoreError> {
     const INVALID: CoreError = CoreError::InvalidData("铁路经停站响应格式无效");
-    if body["status"].as_bool() != Some(true)
-        || body
-            .get("httpstatus")
-            .is_some_and(|status| status.as_u64() != Some(200))
-    {
-        return Err(INVALID);
-    }
-    let stops = body["data"]["data"].as_array().ok_or(INVALID)?;
+    let data = require_success_envelope(body, INVALID, "铁路接口拒绝经停站请求")?;
+    let stops = data["data"].as_array().ok_or(INVALID)?;
     let mut previous = None;
     let mut days = 0i8;
     stops
@@ -269,6 +263,33 @@ pub(crate) fn parse_train_stops(body: &Value) -> Result<Vec<TrainStop>, CoreErro
         .collect()
 }
 
+pub(crate) fn require_success_envelope<'a>(
+    body: &'a Value,
+    invalid: CoreError,
+    rejected: &'static str,
+) -> Result<&'a Value, CoreError> {
+    match body.get("status").and_then(Value::as_bool) {
+        Some(true) => {}
+        Some(false) => return Err(CoreError::Rejected(rejected)),
+        None => return Err(invalid),
+    }
+    if body
+        .get("httpstatus")
+        .is_some_and(|status| status.as_u64() != Some(200))
+        || body.get("messages").is_some_and(|messages| match messages {
+            Value::Null => false,
+            Value::Array(values) => !values.is_empty(),
+            Value::String(value) => !value.trim().is_empty(),
+            _ => true,
+        })
+    {
+        return Err(invalid);
+    }
+    body.get("data")
+        .filter(|value| value.is_object())
+        .ok_or(invalid)
+}
+
 pub fn parse_left_ticket_response(
     body: &Value,
     query_date: &str,
@@ -281,12 +302,11 @@ pub(crate) fn parse_left_ticket_response_on(
     query_date: &str,
     reference_cst_date: &str,
 ) -> Result<Vec<TrainTicket>, CoreError> {
-    if body.get("status").and_then(Value::as_bool) != Some(true) {
-        return Err(CoreError::InvalidData(
-            "12306 did not confirm the ticket query",
-        ));
-    }
-    let data = &body["data"];
+    let data = require_success_envelope(
+        body,
+        CoreError::InvalidData("12306 did not confirm the ticket query"),
+        "12306 拒绝余票查询",
+    )?;
     let rows = data["result"].as_array().ok_or(CoreError::InvalidData(
         "Ticket query response is missing its result list",
     ))?;
@@ -451,5 +471,25 @@ mod tests {
         assert!(parse_left_ticket_response(&body, "2026-12-01").is_err());
         assert!(validate_train_date("2026-02-29").is_err());
         assert!(validate_train_date("2028-02-29").is_ok());
+    }
+
+    #[test]
+    fn response_envelope_rejects_missing_or_mistyped_status_and_messages() {
+        let valid = serde_json::json!({"status":true,"httpstatus":200,"messages":[],"data":{}});
+        assert!(
+            require_success_envelope(&valid, CoreError::InvalidData("invalid"), "rejected").is_ok()
+        );
+        for body in [
+            serde_json::json!({"data":{}}),
+            serde_json::json!({"status":"true","data":{}}),
+            serde_json::json!({"status":true,"httpstatus":401,"data":{}}),
+            serde_json::json!({"status":true,"messages":["请先登录"],"data":{}}),
+            serde_json::json!({"status":true,"messages":"请先登录","data":{}}),
+        ] {
+            assert!(
+                require_success_envelope(&body, CoreError::InvalidData("invalid"), "rejected")
+                    .is_err()
+            );
+        }
     }
 }

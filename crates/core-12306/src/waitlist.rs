@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::{
     Client12306,
     booking::{cached_passenger, parsed_boarding_date, passenger_summary, text},
-    parser::train_date,
+    parser::{require_success_envelope, train_date},
     protocol_map::{from_official_code, to_submit_code},
 };
 
@@ -151,7 +151,7 @@ impl Client12306 {
         let body = self
             .waitlist_json(
                 FACE,
-                &[("secretList", &secrets.secret_list), ("_json_attr", "")],
+                &[("secretList", &secrets.secret_list), ("_json_att", "")],
             )
             .await?;
         let data = success_data(&body)?;
@@ -169,7 +169,7 @@ impl Client12306 {
         let body = self
             .waitlist_json(
                 SUCCESS_RATE,
-                &[("successSecret", &secrets.success_info), ("_json_attr", "")],
+                &[("successSecret", &secrets.success_info), ("_json_att", "")],
             )
             .await?;
         let data = success_data(&body)?;
@@ -206,7 +206,7 @@ impl Client12306 {
         let body = self
             .waitlist_json(
                 SUBMIT,
-                &[("secretList", &secrets.secret_list), ("_json_attr", "")],
+                &[("secretList", &secrets.secret_list), ("_json_att", "")],
             )
             .await?;
         match success_data(&body)?["flag"].as_bool() {
@@ -217,7 +217,7 @@ impl Client12306 {
     }
 
     pub async fn init_waitlist_passenger_api(&self) -> Result<WaitlistInitInfo, CoreError> {
-        let body = self.waitlist_json(INIT, &[("_json_attr", "")]).await?;
+        let body = self.waitlist_json(INIT, &[("_json_att", "")]).await?;
         let data = success_data(&body)?;
         if data
             .get("flag")
@@ -332,24 +332,42 @@ impl Client12306 {
         let Ok(body) = response else {
             return Ok(ambiguous());
         };
-        Ok(
-            match (body["status"].as_bool(), body["data"]["flag"].as_bool()) {
-                (Some(true), Some(true)) => WaitlistConfirmOutcome::Accepted,
-                (Some(false), _) | (Some(true), Some(false)) => {
-                    WaitlistConfirmOutcome::ExplicitlyRejected("铁路接口明确拒绝候补提交".into())
-                }
-                _ => ambiguous(),
+        match require_success_envelope(&body, BAD_REPLY, "铁路接口明确拒绝候补提交") {
+            Ok(data) => match data["flag"].as_bool() {
+                Some(true) => Ok(WaitlistConfirmOutcome::Accepted),
+                Some(false) => Ok(WaitlistConfirmOutcome::ExplicitlyRejected(
+                    "铁路接口明确拒绝候补提交".into(),
+                )),
+                None => Ok(ambiguous()),
             },
-        )
+            Err(CoreError::Rejected(reason)) => Ok(WaitlistConfirmOutcome::ExplicitlyRejected(
+                reason.to_owned(),
+            )),
+            Err(_) => Ok(ambiguous()),
+        }
     }
 
     pub async fn query_waitlist_queue(&self) -> Result<WaitlistQueueOutcome, CoreError> {
         let ambiguous = || WaitlistQueueOutcome::Ambiguous("候补排队结果无法确认".into());
-        let Ok(body) = self.waitlist_json(QUEUE, &[("_json_attr", "")]).await else {
-            return Ok(ambiguous());
+        let body = match self.waitlist_json(QUEUE, &[("_json_att", "")]).await {
+            Ok(body) => body,
+            Err(error) if retryable_waitlist_error(&error) => {
+                return Ok(WaitlistQueueOutcome::Pending {
+                    wait_time_sec: 0,
+                    message: "候补排队请求暂时失败，将按退避重试".into(),
+                });
+            }
+            Err(_) => return Ok(ambiguous()),
         };
-        let Ok(data) = success_data(&body) else {
-            return Ok(ambiguous());
+        let data = match success_data(&body) {
+            Ok(data) => data,
+            Err(error) if retryable_waitlist_error(&error) => {
+                return Ok(WaitlistQueueOutcome::Pending {
+                    wait_time_sec: 0,
+                    message: "候补排队响应暂时无效，将按退避重试".into(),
+                });
+            }
+            Err(_) => return Ok(ambiguous()),
         };
         if data["flag"].as_bool() != Some(true) {
             return Ok(ambiguous());
@@ -380,15 +398,8 @@ impl Client12306 {
     pub async fn query_unpaid_waitlist_orders(
         &self,
     ) -> Result<Vec<UnpaidWaitlistOrder>, CoreError> {
-        let body = self.waitlist_json(UNPAID, &[("_json_attr", "")]).await?;
-        if body["status"].as_bool() != Some(true)
-            || body
-                .get("httpstatus")
-                .is_some_and(|status| status.as_i64() != Some(200))
-        {
-            return Err(BAD_REPLY);
-        }
-        let data = &body["data"];
+        let body = self.waitlist_json(UNPAID, &[("_json_att", "")]).await?;
+        let data = require_success_envelope(&body, BAD_REPLY, "铁路接口拒绝候补订单查询")?;
         if data
             .get("flag")
             .is_some_and(|flag| flag.as_bool() != Some(true))
@@ -412,11 +423,19 @@ fn valid_rate_label(info: &str) -> Option<&str> {
 }
 
 fn success_data(reply: &Value) -> Result<&Value, CoreError> {
-    match reply["status"].as_bool() {
-        Some(true) if reply["data"].is_object() => Ok(&reply["data"]),
-        Some(false) => Err(CoreError::Rejected("铁路接口拒绝候补请求")),
-        _ => Err(BAD_REPLY),
-    }
+    require_success_envelope(reply, BAD_REPLY, "铁路接口拒绝候补请求")
+}
+
+fn retryable_waitlist_error(error: &CoreError) -> bool {
+    matches!(
+        error,
+        CoreError::Network(_)
+            | CoreError::InvalidData(_)
+            | CoreError::Http {
+                status: 500..=599,
+                ..
+            }
+    )
 }
 
 fn number_u32(value: &Value) -> Option<u32> {
@@ -631,5 +650,27 @@ mod tests {
             .collect::<Vec<_>>();
         let capped = waitlist_secrets(&candidates).unwrap();
         assert_eq!(capped.secret_list, "fixture0#O|fixture1#O|fixture2#O|");
+    }
+
+    #[test]
+    fn waitlist_responses_require_boolean_success_http_200_and_empty_messages() {
+        use serde_json::json;
+        assert!(
+            success_data(&json!({
+                "status": true,
+                "httpstatus": 200,
+                "messages": [],
+                "data": {}
+            }))
+            .is_ok()
+        );
+        for body in [
+            json!({"data":{}}),
+            json!({"status":"true","data":{}}),
+            json!({"status":true,"httpstatus":500,"data":{}}),
+            json!({"status":true,"messages":["请先登录"],"data":{}}),
+        ] {
+            assert!(success_data(&body).is_err());
+        }
     }
 }

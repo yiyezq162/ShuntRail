@@ -69,6 +69,8 @@ export const commands = {
 	focusPayWindow: (options?: InvokeOptions) => __TAURI_INVOKE<null>("focus_pay_window", undefined, options),
 	verifyPostPayOrder: (orderNo: string, options?: InvokeOptions) => __TAURI_INVOKE<PostPayCheckOutcome>("verify_post_pay_order", { orderNo }, options),
 	dismissCancelledOrder: (taskId: string, orderNo: string, options?: InvokeOptions) => __TAURI_INVOKE<TaskRecord_Serialize>("dismiss_cancelled_order", { taskId, orderNo }, options),
+	checkAppUpdate: (options?: InvokeOptions) => __TAURI_INVOKE<AppUpdateInfo_Serialize>("check_app_update", undefined, options),
+	downloadAndInstallUpdate: (onProgress: Channel<AppUpdateProgress_Deserialize>, options?: InvokeOptions) => __TAURI_INVOKE<null>("download_and_install_update", { onProgress }, options),
 };
 
 /* Types */
@@ -104,6 +106,50 @@ export type AppStatusSnapshot_Serialize = {
 	station_count: number,
 	task_state: TaskState,
 	maintenance_notice: string | null,
+};
+
+export type AppUpdateInfo = AppUpdateInfo_Serialize | AppUpdateInfo_Deserialize;
+
+export type AppUpdateInfo_Deserialize = {
+	current_version: string,
+	latest_version: string,
+	has_update: boolean,
+	release_url: string,
+	download_url?: string | null,
+	asset_name?: string | null,
+	release_notes?: string | null,
+	published_at?: string | null,
+	supports_in_app_install: boolean,
+};
+
+export type AppUpdateInfo_Serialize = {
+	current_version: string,
+	latest_version: string,
+	has_update: boolean,
+	release_url: string,
+	download_url: string | null,
+	asset_name: string | null,
+	release_notes: string | null,
+	published_at: string | null,
+	supports_in_app_install: boolean,
+};
+
+export type AppUpdateProgress = AppUpdateProgress_Serialize | AppUpdateProgress_Deserialize;
+
+export type AppUpdateProgress_Deserialize = {
+	stage: string,
+	downloaded_bytes: number,
+	total_bytes?: number | null,
+	percent?: number | null,
+	message: string,
+};
+
+export type AppUpdateProgress_Serialize = {
+	stage: string,
+	downloaded_bytes: number,
+	total_bytes: number | null,
+	percent: number | null,
+	message: string,
 };
 
 export type AutoPaySettings = AutoPaySettings_Serialize | AutoPaySettings_Deserialize;

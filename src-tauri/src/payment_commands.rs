@@ -266,9 +266,15 @@ async fn check_pay_environment_inner(
 #[tauri::command]
 #[specta::specta]
 pub fn get_pay_session_snapshot(
-    state: State<'_, ProbeState>,
+    app: AppHandle,
+    app_state: State<'_, AppState>,
+    probe: State<'_, ProbeState>,
 ) -> Result<PaySessionSnapshot, String> {
-    Ok(state.payment.snapshot())
+    let account = app_state.engine.active_account_id().ok();
+    probe
+        .payment
+        .clear_if_account_changed(account.as_deref(), app.get_webview_window("pay").as_ref());
+    Ok(probe.payment.snapshot())
 }
 
 async fn live_start(
@@ -278,15 +284,22 @@ async fn live_start(
 ) -> Result<PaySessionSnapshot, String> {
     let probe = app.state::<ProbeState>();
     let state = app.state::<AppState>();
-    let _session = state.session_update.lock().await;
-    let _windows = probe.windows.lock().await;
-    if target.account_id == "default" {
-        target.account_id = state
-            .engine
-            .active_account_id()
-            .map_err(|error| error.to_string())?;
-    }
-    let generation = probe.payment.begin(Some(target.order_no.clone()), false)?;
+    let generation = {
+        // Serialize only the begin/account snapshot. The railway and cookie
+        // requests below must not hold the global session lock.
+        let _session = state.session_update.lock().await;
+        if target.account_id == "default" {
+            target.account_id = state
+                .engine
+                .active_account_id()
+                .map_err(|error| error.to_string())?;
+        }
+        probe.payment.begin_for_account(
+            Some(target.order_no.clone()),
+            false,
+            Some(target.account_id.clone()),
+        )?
+    };
     probe.monitor().stop();
 
     let attempt = async {
@@ -309,10 +322,13 @@ async fn live_start(
             return Err("支付流程已停止".into());
         }
         probe.warmup.clear();
-        let window = match app.get_webview_window("pay") {
-            Some(window) => window,
-            None => create_pay_window(app, &probe, probe.local_url("/pay-start"))
-                .map_err(|error| error.to_string())?,
+        let window = {
+            let _windows = probe.windows.lock().await;
+            match app.get_webview_window("pay") {
+                Some(window) => window,
+                None => create_pay_window(app, &probe, probe.local_url("/pay-start"))
+                    .map_err(|error| error.to_string())?,
+            }
         };
         // Move off any previous railway document before changing its cookie store.
         probe
@@ -321,11 +337,15 @@ async fn live_start(
         replace_railway_cookies(window.clone(), cookies)
             .await
             .map_err(|error| error.to_string())?;
-        if !probe.payment.isolate(generation, false) {
-            return Err("支付流程已停止".into());
+        {
+            let _windows = probe.windows.lock().await;
+            if !probe.payment.isolate(generation, false) {
+                return Err("支付流程已停止".into());
+            }
+            let destination =
+                Url::parse(core_12306::ORDERS_PAGE).expect("valid railway order page");
+            probe.payment.navigate(generation, &window, destination)?;
         }
-        let destination = Url::parse(core_12306::ORDERS_PAGE).expect("valid railway order page");
-        probe.payment.navigate(generation, &window, destination)?;
         controller::start(
             app.clone(),
             window,
@@ -574,10 +594,12 @@ pub async fn verify_post_pay_order(
     state: State<'_, AppState>,
     order_no: String,
 ) -> Result<PostPayCheckOutcome, String> {
-    let _session = state.session_update.lock().await;
     let probe = app.state::<ProbeState>();
-    if probe.payment.is_running() {
-        return Err("支付流程仍在运行，请稍候再核对".into());
+    {
+        let _session = state.session_update.lock().await;
+        if probe.payment.is_running() {
+            return Err("支付流程仍在运行，请稍候再核对".into());
+        }
     }
     if state.payment_session_cookies().is_empty() {
         return Err("请先同步铁路登录态".into());
@@ -609,16 +631,21 @@ pub async fn dismiss_cancelled_order(
     task_id: String,
     order_no: String,
 ) -> Result<TaskRecord, String> {
-    let _session = state.session_update.lock().await;
-    if state.payment_session_cookies().is_empty() {
-        return Err("请先同步铁路登录态".into());
+    let probe = app.state::<ProbeState>();
+    {
+        let _session = state.session_update.lock().await;
+        if probe.payment.is_running() {
+            return Err("支付流程仍在运行，请稍候再核对".into());
+        }
+        if state.payment_session_cookies().is_empty() {
+            return Err("请先同步铁路登录态".into());
+        }
     }
     let task = state
         .engine
         .dismiss_cancelled_order(&task_id, &order_no)
         .await
         .map_err(|error| error.to_string())?;
-    let probe = app.state::<ProbeState>();
     let _windows = probe.windows.lock().await;
     probe
         .payment

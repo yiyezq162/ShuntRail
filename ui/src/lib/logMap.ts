@@ -105,7 +105,24 @@ const LOG_SOURCE_LABELS: Record<string, string> = {
   keyring: "钥匙串",
 };
 
+const UNKNOWN_LOG_LEVEL_META: LogLevelMeta = {
+  zh: "未知",
+  dotClass: "bg-orange-500",
+  badgeClass:
+    "bg-orange-500/12 text-orange-700 ring-1 ring-inset ring-orange-500/25 dark:bg-orange-400/14 dark:text-orange-300 dark:ring-orange-400/25",
+  textClass: "text-foreground/90",
+};
+
+export function getLogLevelMeta(level: LogLevel | string): LogLevelMeta {
+  if (typeof level !== "string") return UNKNOWN_LOG_LEVEL_META;
+  return (
+    (LOG_LEVEL_META as Record<string, LogLevelMeta | undefined>)[level] ??
+    UNKNOWN_LOG_LEVEL_META
+  );
+}
+
 export function getLogSourceLabel(source: string): string {
+  if (typeof source !== "string") return "系统";
   const normalized = source.trim().toLowerCase();
   return LOG_SOURCE_LABELS[normalized] ?? (source.trim() || "系统");
 }

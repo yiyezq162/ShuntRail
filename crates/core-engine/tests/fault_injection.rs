@@ -633,6 +633,22 @@ async fn concurrent_tasks_coalesce_queries_pause_the_same_account_and_ignore_sta
     assert_eq!(current.generation, stopped.generation);
     assert_eq!(current.attempts, 0);
     assert_eq!(rig.mock.submits.load(SeqCst), 1);
+    let purposes = rig.mock.purpose_codes.lock().unwrap().clone();
+    assert!(purposes.iter().any(|purpose| purpose == "ADULT"));
+}
+
+#[tokio::test]
+async fn student_purpose_code_reaches_queue_and_confirm_requests() {
+    let rig = Rig::new(Mock::default()).await;
+    let engine = rig.engine();
+    let mut config = rig.config("学生票目的码").await;
+    config.purpose_code = PurposeCode::Student;
+    let task = engine.create_task(config).unwrap();
+    engine.start_task(&task.id).await.unwrap();
+    state(&engine, &task.id, TaskState::LockedPendingPay).await;
+    let purposes = rig.mock.purpose_codes.lock().unwrap().clone();
+    assert!(purposes.iter().any(|purpose| purpose == "0X00"));
+    engine.stop_task(&task.id).unwrap();
 }
 
 #[tokio::test]
@@ -863,7 +879,7 @@ async fn post_pay_requires_positive_payment_after_disappearance_from_unpaid_orde
     }
     rig.mock.unpaid_mode.store(0, SeqCst);
     assert!(engine.verify_post_pay_order("fabricated").await.is_err());
-    for mode in [0, 3] {
+    for mode in [0] {
         rig.mock.completed_mode.store(mode, SeqCst);
         let outcome = engine.verify_post_pay_order("E-RECOVERED").await.unwrap();
         assert_eq!(outcome.status, "absent_from_unpaid_needs_verify");
@@ -874,6 +890,8 @@ async fn post_pay_requires_positive_payment_after_disappearance_from_unpaid_orde
         );
         assert!(stored_intents(&rig.path)[0].reason.is_none());
     }
+    *rig.mock.history_tickets.lock().unwrap() =
+        vec![mock::order_ticket("示例乘车人", "已支付", "北京南")];
     rig.mock.completed_mode.store(1, SeqCst);
     let confirmed = engine.verify_post_pay_order("E-RECOVERED").await.unwrap();
     assert!(!confirmed.still_unpaid && confirmed.confirmed_paid);
@@ -900,6 +918,8 @@ async fn verified_cancellation_unlocks_the_matching_task() {
     .await;
     let engine = rig.engine();
     let task = locked_payment_task(&rig, &engine).await;
+    *rig.mock.history_tickets.lock().unwrap() =
+        vec![mock::order_ticket("示例乘车人", "已取消", "北京南")];
     let result = engine.verify_post_pay_order("E-RECOVERED").await.unwrap();
     assert_eq!(result.status, "cancelled_on_12306");
     assert!(!result.confirmed_paid && !result.still_unpaid);
@@ -916,7 +936,7 @@ async fn verified_cancellation_unlocks_the_matching_task() {
 }
 
 #[tokio::test]
-async fn dismiss_requires_successful_unpaid_check_and_unlocks_even_when_history_fails() {
+async fn dismiss_requires_complete_cancellation_evidence_before_unlocking() {
     let rig = Rig::new(Mock {
         completed_mode: 3.into(),
         ..Mock::default()
@@ -959,6 +979,17 @@ async fn dismiss_requires_successful_unpaid_check_and_unlocks_even_when_history_
     );
 
     rig.mock.unpaid_mode.store(0, SeqCst);
+    let still_locked = engine
+        .dismiss_cancelled_order(&task.id, "E-RECOVERED")
+        .await
+        .unwrap_err();
+    assert!(still_locked.to_string().contains("无法核对 12306 历史订单"));
+    assert_eq!(
+        engine.get_task(&task.id).unwrap().unwrap().state,
+        TaskState::LockedPendingPay
+    );
+    *rig.mock.history_tickets.lock().unwrap() =
+        vec![mock::order_ticket("示例乘车人", "已取消", "北京南")];
     let unlocked = engine
         .dismiss_cancelled_order(&task.id, "E-RECOVERED")
         .await
@@ -989,6 +1020,8 @@ async fn dismissing_an_already_paid_order_records_payment_and_refuses_cancellati
     .await;
     let engine = rig.engine();
     let task = locked_payment_task(&rig, &engine).await;
+    *rig.mock.history_tickets.lock().unwrap() =
+        vec![mock::order_ticket("示例乘车人", "已支付", "北京南")];
     assert_eq!(
         engine
             .dismiss_cancelled_order(&task.id, "E-RECOVERED")

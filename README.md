@@ -58,12 +58,19 @@ pnpm dlx @tauri-apps/cli@2.13.0 dev
 ```sh
 pnpm --dir ui typecheck
 pnpm --dir ui test:cashier
+pnpm --dir ui test:booking
 pnpm --dir ui build
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
 ```
 
-[收银台 DOM 测试](src-tauri/tests/cashier-dom.test.cjs) 通过 Node.js 和 jsdom 加载本地页面样本。Rust 工作区测试默认会重新生成 `ui/src/bindings.ts`。
+[收银台 DOM 测试](src-tauri/tests/cashier-dom.test.cjs) 和订单界面测试通过 Node.js 与 jsdom 加载本地页面样本。Rust 工作区测试会重新生成 `ui/src/bindings.ts`，CI 随后执行工作树漂移检查，生成结果与仓库不一致时构建失败。
+
+### 测试证据边界
+
+- `cargo test --locked --workspace`、`test:cashier` 和 `test:booking` 是本地 fixture 与静态回归，结果只说明离线样本通过。
+- 桌面 WebView 导航、cookie 交接和收银台窗口需要在 macOS 或 Windows 桌面环境单独验收。
+- 真实 12306 登录、候补、通知网络、支付宝收银台和 Windows 实机仍标记为 UNKNOWN，离线 fixture 不替代这些验证。
 
 ### 构建桌面安装包
 

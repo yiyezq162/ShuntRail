@@ -50,6 +50,9 @@ function mockRailway() {
   return {
     handlers,
     calls,
+    transformCallback(cb) {
+      return cb;
+    },
     async invoke(cmd, args) {
       calls.push([cmd, args]);
       if (!(cmd in handlers)) throw new Error("Unexpected IPC: " + cmd);
@@ -58,7 +61,7 @@ function mockRailway() {
   };
 }
 
-let server, root, store, App, addDaysFromTodayCst, ipc, createRoot;
+let server, root, store, App, addDaysFromTodayCst, utils, updater, ipc, createRoot;
 const state = () => store.getState();
 const byLabel = (label) => document.querySelector(`[aria-label="${label}"]`);
 const button = (text) => [...document.querySelectorAll("button")].find(
@@ -93,7 +96,9 @@ before(async () => {
   });
   ({ App } = await server.ssrLoadModule("/src/App.tsx"));
   ({ useAppStore: store } = await server.ssrLoadModule("/src/store/useAppStore.ts"));
-  ({ addDaysFromTodayCst } = await server.ssrLoadModule("/src/lib/utils.ts"));
+  utils = await server.ssrLoadModule("/src/lib/utils.ts");
+  ({ addDaysFromTodayCst } = utils);
+  updater = await server.ssrLoadModule("/src/lib/updater.ts");
 });
 
 beforeEach(async () => {
@@ -572,4 +577,628 @@ test("dismissal paid refresh leaves a different order's post-payment outcome alo
   await click(button("我已取消订单"));
   assert.equal(state().tasks[0].state, "Completed");
   assert.equal(state().lastPostPayOutcome, otherOutcome);
+});
+
+// #15: DateTimePickerPopover editable time input
+test("issue #15: scheduled sale time inputs allow free editing and format on blur/confirm", async () => {
+  await click(button("创建不限车次任务"));
+  const toggleSale = [...document.querySelectorAll('[role="dialog"] label')]
+    .find((el) => el.textContent.includes("定时起售")).querySelector("button");
+  await click(toggleSale);
+
+  const pickerTrigger = [...document.querySelectorAll('[role="dialog"] button')]
+    .find((el) => el.textContent.includes("点击选择起售日期"));
+  await click(pickerTrigger);
+
+  const hourInput = byLabel("小时");
+  const minuteInput = byLabel("分钟");
+  const secondInput = byLabel("秒");
+  assert.ok(hourInput && minuteInput && secondInput);
+
+  // Clearing and typing single digit must not immediately force "00" or "01"
+  await input(hourInput, "");
+  assert.equal(hourInput.value, "");
+  await input(hourInput, "1");
+  assert.equal(hourInput.value, "1");
+  await input(hourInput, "14");
+  assert.equal(hourInput.value, "14");
+
+  // Out-of-range value clamps on blur (React listens to focusout / blur)
+  await input(minuteInput, "75");
+  await act(async () => {
+    minuteInput.focus();
+    minuteInput.blur();
+  });
+  assert.equal(minuteInput.value, "59");
+
+  await input(minuteInput, "35");
+  await input(secondInput, "9");
+  await click(button("确定"));
+
+  const updatedTriggerText = [...document.querySelectorAll('[role="dialog"] button')]
+    .map((el) => el.textContent)
+    .join(" ");
+  assert.match(updatedTriggerText, /14:35:09/);
+});
+
+// #16: Idle session keepalive
+test("issue #16: idle keepalive is single-flight, handles expiry, and triggers on stale focus", async () => {
+  const firstKeepalive = deferCommand("sync_login_session");
+  let p1, p2;
+  await act(async () => {
+    p1 = state().keepaliveSession();
+    p2 = state().keepaliveSession();
+  });
+  const syncCalls = () => ipc.calls.filter(([cmd]) => cmd === "sync_login_session");
+  assert.equal(syncCalls().length, 1);
+
+  await act(async () => {
+    firstKeepalive.resolve({
+      ...status.session,
+      logged_in: true,
+      last_checked_ms: Date.now(),
+    });
+    await Promise.all([p1, p2]);
+  });
+  assert.equal(state().appStatus.session.logged_in, true);
+
+  // Stale focus (>4 min) triggers keepalive automatically
+  await act(async () => {
+    store.setState({
+      appStatus: {
+        ...status,
+        session: {
+          ...status.session,
+          last_checked_ms: Date.now() - 5 * 60 * 1000,
+        },
+      },
+    });
+  });
+  ipc.handlers.sync_login_session = () => ({
+    ...status.session,
+    logged_in: false,
+    account_id: null,
+  });
+  await act(async () => {
+    window.dispatchEvent(new window.Event("focus"));
+  });
+  assert.equal(syncCalls().length, 2);
+  assert.equal(state().appStatus.session.logged_in, false);
+  assert.ok(state().toasts.some((t) => t.tone === "warn" && t.message.includes("登录态已失效")));
+});
+
+// #17: Waitlist eligibility diagnostics in CreateTaskModal and TasksView
+test("issue #17: waitlist diagnosis explains why selected train/seat cannot switch to waitlist", async () => {
+  ipc.handlers.query_tickets = ({ params }) => {
+    const res = tickets(params.train_date);
+    return {
+      ...res,
+      trains: [
+        {
+          ...res.trains[0],
+          waitlist_eligible: false,
+          seats: { second_class: "None" },
+        },
+      ],
+    };
+  };
+  await click(button("查询余票"));
+  await click(byLabel("选择车次 " + exact));
+  await click(button("一键创建抢票任务"));
+  const toggleWaitlist = [...document.querySelectorAll('[role="dialog"] label')]
+    .find((el) => el.textContent.includes("无票时自动转候补")).querySelector("button");
+  await click(toggleWaitlist);
+  assert.match(
+    document.querySelector('[role="dialog"]').textContent,
+    /G1 当前 12306 未开放候补资格/,
+  );
+
+  // Also test TasksView diagnostic display when Monitoring + waitlist enabled + waitlist_state None
+  await click(byLabel("关闭弹窗"));
+  await act(async () => {
+    store.setState({
+      activeView: "tasks",
+      tasks: [
+        {
+          id: "wl-diag-1",
+          state: "Monitoring",
+          waitlist_state: "None",
+          attempts: 3,
+          last_message: "候补候选为空：G1 二等座被限流",
+          config: {
+            account_id: "account-A",
+            name: "候补诊断测试",
+            train_dates: [addDaysFromTodayCst(1)],
+            from_station: "BJP",
+            from_station_name: "北京",
+            to_station: "SHH",
+            to_station_name: "上海",
+            train_codes: ["G1"],
+            train_routes: [],
+            train_types: [],
+            seat_priorities: ["SecondClass"],
+            passengers: [passenger],
+            sale_start_at_ms: null,
+            waitlist: { enabled: true },
+            partial_submit: { enabled: false, min_passengers: 1 },
+            multi_station: { enabled: false, extensions: [] },
+          },
+        },
+      ],
+    });
+  });
+  assert.match(document.body.textContent, /待转候补（余票监控中）/);
+  assert.match(document.body.textContent, /候补候选为空：G1 二等座被限流/);
+});
+
+// #19: Unified in-app update entry & semver check
+test("issue #19: single unified update entry across all views, silent when up-to-date/offline, shows progress and error fallback", async () => {
+  assert.equal(updater.compareSemver("0.1.0", "0.2.0"), 1);
+  assert.equal(updater.compareSemver("0.1.0", "v0.1.0"), 0);
+  assert.equal(updater.compareSemver("0.2.0", "0.1.9"), -1);
+  assert.equal(updater.compareSemver("0.2.0-rc.1", "0.2.0"), 1);
+
+  // Up-to-date: no prominent update entry
+  await act(async () => {
+    store.setState({
+      updateInfo: {
+        current_version: "0.1.0",
+        latest_version: "0.1.0",
+        has_update: false,
+        release_url: updater.GITHUB_RELEASES_PAGE_URL,
+        download_url: null,
+        asset_name: null,
+        release_notes: null,
+        published_at: null,
+      },
+    });
+  });
+  assert.equal(document.querySelectorAll('[aria-label^="应用更新"]').length, 0);
+
+  // Offline / check failure on silent check does not block or toast
+  ipc.handlers.check_app_update = () => { throw new Error("network offline"); };
+  await act(async () => {
+    await state().checkAppUpdate({ silent: true });
+  });
+  assert.equal(state().toasts.length, 0);
+  assert.equal(document.querySelectorAll('[aria-label^="应用更新"]').length, 0);
+
+  // New release available: exactly 1 entry across every view
+  ipc.handlers.check_app_update = () => ({
+    current_version: "0.1.0",
+    latest_version: "0.2.0",
+    has_update: true,
+    release_url: "https://github.com/yiyezq162/ShuntRail/releases/tag/v0.2.0",
+    download_url: "https://github.com/yiyezq162/ShuntRail/releases/download/v0.2.0/ShuntRail.dmg",
+    asset_name: "ShuntRail.dmg",
+    release_notes: "修复多项问题并新增内置更新",
+    published_at: "2026-12-20T00:00:00Z",
+    supports_in_app_install: true,
+  });
+  await act(async () => {
+    await state().checkAppUpdate({ silent: true });
+  });
+  for (const navLabel of ["查票", "我的任务", "自动支付", "通知与加速"]) {
+    await click(button(navLabel));
+    assert.equal(
+      document.querySelectorAll('[aria-label="应用更新 v0.2.0"]').length,
+      1,
+      `expected exactly one update entry on ${navLabel}`,
+    );
+  }
+
+  // Click opens popover with manual fallback & one-click install; failure shows explicit error
+  await click(byLabel("应用更新 v0.2.0"));
+  const dialog = byLabel("应用更新");
+  assert.ok(dialog);
+  assert.match(dialog.textContent, /当前 v0\.1\.0 → 最新 v0\.2\.0/);
+  assert.match(dialog.textContent, /修复多项问题/);
+  assert.ok(dialog.querySelector('a[href*="ShuntRail.dmg"]'));
+
+  ipc.handlers.download_and_install_update = () => { throw new Error("校验和验证失败"); };
+  await click(button("立即更新"));
+  assert.match(dialog.textContent, /自动更新失败.*校验和验证失败/);
+  assert.ok(button("重试更新"));
+});
+
+  // #33: Single-flight polling does not pile up concurrent IPC calls when monitoring IPC is slow
+test("issue #33: slow monitoring IPC keeps at most 1 in-flight poll", async () => {
+  const realSetTimeout = window.setTimeout;
+  const realClearTimeout = window.clearTimeout;
+  const scheduled = [];
+  let nextId = 1;
+  window.setTimeout = (fn, ms) => {
+    const id = nextId++;
+    scheduled.push({ id, fn, ms, cleared: false });
+    return id;
+  };
+  window.clearTimeout = (id) => {
+    const entry = scheduled.find((item) => item.id === id);
+    if (entry) entry.cleared = true;
+  };
+  try {
+    const monitoringTask = {
+      id: "mon-1",
+      state: "Monitoring",
+      waitlist_state: "None",
+      attempts: 1,
+      config: {
+        account_id: "account-A",
+        name: "慢 IPC 单飞测试",
+        train_dates: [addDaysFromTodayCst(1)],
+        from_station: "BJP",
+        from_station_name: "北京",
+        to_station: "SHH",
+        to_station_name: "上海",
+        train_codes: ["G1"],
+        train_routes: [],
+        train_types: [],
+        seat_priorities: ["SecondClass"],
+        passengers: [passenger],
+        sale_start_at_ms: null,
+        waitlist: { enabled: false },
+        partial_submit: { enabled: false, min_passengers: 1 },
+        multi_station: { enabled: false, extensions: [] },
+      },
+    };
+    const slowTasks = deferCommand("list_tasks");
+    await act(async () => {
+      store.setState({ tasks: [monitoringTask] });
+    });
+
+    const monitoringTimers = () =>
+      scheduled.filter((item) => !item.cleared && item.ms === 1500);
+    assert.equal(monitoringTimers().length, 1);
+
+    // Fire the first 1500ms tick; list_tasks is still pending (slow IPC)
+    await act(async () => {
+      monitoringTimers()[0].fn();
+    });
+    assert.equal(ipc.calls.filter(([cmd]) => cmd === "list_tasks").length, 1);
+    // No second 1500ms timer is scheduled while the first poll is still in flight!
+    assert.equal(monitoringTimers().length, 1);
+
+    // Resolve slow IPC with task still monitoring; only now should the next tick be scheduled
+    await act(async () => {
+      slowTasks.resolve([monitoringTask]);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    assert.equal(monitoringTimers().length, 2);
+  } finally {
+    window.setTimeout = realSetTimeout;
+    window.clearTimeout = realClearTimeout;
+  }
+});
+
+// #33: Out-of-order warmup & CDN responses, trusted dismissal evidence, draft preservation
+test("issue #33: out-of-order warmup and CDN reads cannot revert newer state", async () => {
+  const warmup1 = deferCommand("get_pay_warmup_status");
+  let w1;
+  await act(async () => { w1 = state().refreshPayWarmupStatus(); });
+  ipc.handlers.get_pay_warmup_status = () => ({
+    window_open: false,
+    completed: true,
+    updated_at_ms: 200,
+  });
+  await act(async () => { await state().refreshPayWarmupStatus(); });
+  assert.equal(state().payWarmupStatus.completed, true);
+
+  await act(async () => {
+    warmup1.resolve({ window_open: false, completed: false, updated_at_ms: 100 });
+    await w1;
+  });
+  assert.equal(state().payWarmupStatus.completed, true);
+
+  // Startup CDN query delayed while user disables CDN
+  const oldCdn = deferCommand("get_cdn_status");
+  let startupPoll;
+  await act(async () => { startupPoll = state().pollStartupAndLoginStatus(); });
+  ipc.handlers.set_cdn_enabled = () => ({
+    enabled: false,
+    total_candidates: 5,
+    healthy_count: 5,
+    prewarmed_count: 2,
+    cooling_down_count: 0,
+    active_top_n: 2,
+    write_route_policy: "direct",
+    nodes: [],
+  });
+  await act(async () => { await state().setCdnEnabled(false); });
+  assert.equal(state().cdnStatus.enabled, false);
+  await act(async () => {
+    oldCdn.resolve({
+      enabled: true,
+      total_candidates: 5,
+      healthy_count: 5,
+      prewarmed_count: 2,
+      cooling_down_count: 0,
+      active_top_n: 2,
+      write_route_policy: "direct",
+      nodes: [],
+    });
+    await startupPoll;
+  });
+  assert.equal(state().cdnStatus.enabled, false);
+});
+
+test("issue #33: dismissal success with failed refresh reports needs-review and does not claim unlocked", async () => {
+  const db = await lockedOrder();
+  const outcome = state().lastPostPayOutcome;
+  ipc.handlers.dismiss_cancelled_order = () => ({ ...db.task, state: "Idle", last_order_no: null });
+  ipc.handlers.list_tasks = () => { throw new Error("sqlite busy"); };
+  await click(button("我已取消订单"));
+  assert.equal(state().lastPostPayOutcome, outcome);
+  assert.ok(!state().toasts.some((t) => t.tone === "success"));
+  assert.ok(!state().toasts.some((t) => t.message.includes("锁单已解除")));
+  assert.ok(state().toasts.some((t) => t.tone === "warn" && t.message.includes("待核对")));
+});
+
+test("issue #33: background settings refresh does not overwrite dirty AutoPay or Notify drafts", async () => {
+  const baseAutoPay = {
+    enabled: false,
+    reject_no_seat_pay: true,
+    max_single_amount_yuan: 1500,
+    max_task_total_yuan: 3000,
+    allowed_payment_methods: ["余额宝", "余额"],
+    selector_timeout_secs: 15,
+    auto_trigger_on_lock: false,
+  };
+  await act(async () => {
+    store.setState({ autoPaySettings: baseAutoPay, activeView: "autopay" });
+  });
+  const singleCapInput = byLabel("单笔上限 (元)");
+  await input(singleCapInput, "888");
+  assert.equal(singleCapInput.value, "888");
+
+  // External refresh arrives with server value 2000
+  ipc.handlers.get_auto_pay_settings = () => ({
+    ...baseAutoPay,
+    max_single_amount_yuan: 2000,
+  });
+  await act(async () => { await state().loadAutoPaySettings(); });
+  assert.equal(byLabel("单笔上限 (元)").value, "888");
+
+  // NotifySettingsTab draft preservation
+  const baseNotify = {
+    sound_enabled: true,
+    os_native_enabled: true,
+    dedup_window_secs: 30,
+    timeout_secs: 5,
+    bark: { enabled: false, server_url: "https://api.day.app", device_key: "", group: "ShuntRail", sound: null },
+    webhook: { enabled: false, provider: "WeCom", url: "" },
+    wechat_push: { enabled: false, provider: "ServerChan", token: "" },
+    smtp: { enabled: false, host: "", port: 465, username: "", password: "", from: "", to: "", use_tls: true },
+  };
+  ipc.handlers.get_notify_secrets_status = () => ({
+    bark_key_saved: false, webhook_url_saved: false, wechat_token_saved: false, smtp_password_saved: false,
+  });
+  await act(async () => {
+    store.setState({ notifySettings: baseNotify, activeView: "settings" });
+  });
+  await input(byLabel("Bark Device Key"), "my-unsaved-secret");
+  await input(byLabel("通知去重窗口秒数"), "99");
+  ipc.handlers.get_notify_settings = () => ({
+    ...baseNotify,
+    dedup_window_secs: 45,
+  });
+  await act(async () => { await state().loadNotifySettings(); });
+  assert.equal(byLabel("Bark Device Key").value, "my-unsaved-secret");
+  assert.equal(byLabel("通知去重窗口秒数").value, "99");
+});
+
+// #35: Unknown enums, missing/non-boolean fields, and full numeric validation
+test("issue #35: unknown enums and malformed fixtures do not crash and disable dangerous actions", async () => {
+  await act(async () => {
+    store.setState({
+      activeView: "tasks",
+      logDockOpen: true,
+      tasks: [
+        {
+          id: "weird-task",
+          state: "NewUnknownState",
+          waitlist_state: "MysteryWaitlist",
+          attempts: 1,
+          last_order_no: "ORD999",
+          config: {
+            account_id: "account-A",
+            name: "异常枚举任务",
+            seat_priorities: ["AlienSeat"],
+            waitlist: { enabled: "yes" },
+          },
+        },
+      ],
+      orderIntents: [
+        {
+          id: "weird-intent",
+          account_id: "account-A",
+          status: "AlienIntentStatus",
+          train_code: "G9",
+          train_date: addDaysFromTodayCst(1),
+          seat_type: "AlienSeat",
+          passenger_names: ["测试乘客"],
+          updated_at_ms: Date.now(),
+        },
+      ],
+      paySession: {
+        generation: 1,
+        phase: "FutureUnknownPhase",
+        updated_at_ms: Date.now(),
+        order_no: "ORD999",
+        is_mock_test: false,
+        observed_amount_yuan: null,
+        banner_dismissed: "yes",
+      },
+      logs: [
+        {
+          id: 99,
+          ts_ms: Date.now(),
+          level: "FatalAlien",
+          source: "unknown_mod",
+          message: "未知日志级别安全降级测试",
+        },
+      ],
+    });
+  });
+
+  // No crash; unknown labels rendered; unknown protection alert active
+  assert.match(document.body.textContent, /未知状态（待核验）/);
+  assert.match(document.body.textContent, /候补状态未知（待核对）/);
+  assert.match(document.body.textContent, /未知订单状态（待核对）/);
+  assert.match(document.body.textContent, /出单结果待确认（防重购保护中）/);
+
+  // Dangerous actions (start & delete) disabled for unknown-state task
+  assert.equal(button("启动").disabled, true);
+  assert.equal(document.querySelector('[title="任务状态未知，暂不可删除"]').disabled, true);
+
+  // AutoPayView renders unknown pay phase safely and disables trigger buttons
+  await click(button("自动支付"));
+  assert.match(document.body.textContent, /未知支付状态（请人工核对）/);
+  assert.equal(button("一键演练自动付款").disabled, true);
+
+  // Non-boolean confirmed_paid or mixed refund status must never be treated as paid/cancelled
+  ipc.handlers.verify_post_pay_order = () => ({
+    order_no: "ORD999",
+    status: "mixed_ticket_states_needs_verify",
+    confirmed_paid: "true",
+    still_unpaid: false,
+    message: "部分票已退票，请人工核对",
+  });
+  await act(async () => { await state().verifyPostPayOrder("ORD999"); });
+  assert.ok(state().lastPostPayOutcome !== null);
+  assert.ok(!state().toasts.some((t) => t.tone === "success"));
+  assert.match(utils.formatPostPayStatusZh("mixed_ticket_states_needs_verify"), /人工核对/);
+  assert.match(utils.formatPostPayStatusZh("needs_review"), /人工核对/);
+});
+
+test("issue #35: strict numeric validation rejects 12abc, whitespace, negative, and overflow", async () => {
+  for (const bad of ["12abc", "   ", "-5", "99999999999999999999", "12.5", "+10"]) {
+    const res = utils.parseStrictOptionalInt(bad, { min: 0, max: 100_000, label: "预付款上限" });
+    assert.equal(res.ok, false, `expected reject for ${JSON.stringify(bad)}`);
+  }
+  assert.deepEqual(
+    utils.parseStrictOptionalInt("", { min: 0, max: 100_000, label: "预付款上限" }),
+    { ok: true, value: null },
+  );
+  assert.deepEqual(
+    utils.parseStrictOptionalInt("120", { min: 0, max: 100_000, label: "预付款上限" }),
+    { ok: true, value: 120 },
+  );
+
+  // End-to-end CreateTaskModal rejects "12abc" in waitlist max prepay and blocks create_task IPC
+  await click(button("创建不限车次任务"));
+  await click(button("测试乘客"));
+  const toggleWaitlist = [...document.querySelectorAll('[role="dialog"] label')]
+    .find((el) => el.textContent.includes("无票时自动转候补")).querySelector("button");
+  await click(toggleWaitlist);
+
+  for (const bad of ["12abc", "   ", "-1", "999999999999"]) {
+    await input(byLabel("候补预付款上限"), bad);
+    await click(button("创建并保存任务"));
+    assert.equal(ipc.calls.filter(([cmd]) => cmd === "create_task").length, 0);
+    assert.ok(document.querySelector('[role="dialog"] [role="alert"]'));
+  }
+
+  // Also reject "12abc" in multi-station extra cost add button
+  const dialog = document.querySelector('[role="dialog"]');
+  await click(dialog.querySelector("summary"));
+  const multi = [...dialog.querySelectorAll("label")]
+    .find((el) => el.textContent.includes("启用买长乘短"));
+  await click(multi.querySelector("button"));
+  await input(byLabel("买长乘短加价"), "12abc");
+  await click(button("添加候选"));
+  assert.match(dialog.querySelector('[role="alert"]').textContent, /买长乘短加价/);
+});
+
+// #20: Enabling local AutoPay must never implicitly enable auto_trigger_on_lock
+test("issue #20: enabling AutoPay keeps auto_trigger_on_lock independent and shows explicit notice", async () => {
+  const baseAutoPay = {
+    enabled: false,
+    reject_no_seat_pay: true,
+    max_single_amount_yuan: 1500,
+    max_task_total_yuan: 3000,
+    allowed_payment_methods: ["余额宝", "余额"],
+    selector_timeout_secs: 15,
+    auto_trigger_on_lock: false,
+  };
+  let savedPayload = null;
+  ipc.handlers.save_auto_pay_settings = ({ settings }) => {
+    savedPayload = settings;
+    return settings;
+  };
+  await act(async () => {
+    store.setState({ autoPaySettings: baseAutoPay, activeView: "autopay" });
+  });
+
+  const switchByLabel = (text) =>
+    [...document.querySelectorAll("label")]
+      .find((el) => el.textContent.includes(text))
+      ?.querySelector('button[role="switch"]');
+
+  const enableSwitch = switchByLabel("启用本机自动支付");
+  const lockTriggerSwitch = switchByLabel("锁单自动触发");
+  assert.ok(enableSwitch && lockTriggerSwitch);
+  assert.equal(enableSwitch.getAttribute("aria-checked"), "false");
+  assert.equal(lockTriggerSwitch.getAttribute("aria-checked"), "false");
+
+  // Turning on local AutoPay MUST NOT implicitly flip auto_trigger_on_lock to true
+  await click(enableSwitch);
+  assert.equal(enableSwitch.getAttribute("aria-checked"), "true");
+  assert.equal(lockTriggerSwitch.getAttribute("aria-checked"), "false");
+  assert.match(
+    document.body.textContent,
+    /已开启自动支付，但「锁单自动触发」处于关闭状态/,
+  );
+
+  // Saving persists enabled=true with auto_trigger_on_lock still false
+  await click(button("保存支付策略"));
+  assert.equal(savedPayload?.enabled, true);
+  assert.equal(savedPayload?.auto_trigger_on_lock, false);
+
+  // Explicitly toggling auto_trigger_on_lock works independently
+  await click(lockTriggerSwitch);
+  assert.equal(lockTriggerSwitch.getAttribute("aria-checked"), "true");
+  await click(button("保存支付策略"));
+  assert.equal(savedPayload?.enabled, true);
+  assert.equal(savedPayload?.auto_trigger_on_lock, true);
+});
+
+// #30: Reject unsupported custom payment methods before saving and restrict to cashier presets
+test("issue #30: AutoPay restricts payment methods to cashier presets and rejects unsupported legacy entries", async () => {
+  const legacySettings = {
+    enabled: false,
+    reject_no_seat_pay: true,
+    max_single_amount_yuan: 1500,
+    max_task_total_yuan: 3000,
+    allowed_payment_methods: ["招行信用卡", "余额宝"],
+    selector_timeout_secs: 15,
+    auto_trigger_on_lock: false,
+  };
+  let savedPayload = null;
+  ipc.handlers.save_auto_pay_settings = ({ settings }) => {
+    savedPayload = settings;
+    return settings;
+  };
+  await act(async () => {
+    store.setState({ autoPaySettings: legacySettings, activeView: "autopay" });
+  });
+
+  // No arbitrary custom method input box should exist
+  assert.equal(
+    document.querySelector('input[placeholder*="自定义方式"]'),
+    null,
+  );
+  // Legacy unsupported entry is clearly marked and blocks save
+  assert.match(document.body.textContent, /收银台不支持/);
+  await click(button("保存支付策略"));
+  assert.equal(savedPayload, null);
+  assert.match(
+    document.querySelector('[role="alert"]').textContent,
+    /包含收银台不支持的付款方式：招行信用卡/,
+  );
+
+  // Removing the unsupported entry allows saving only supported cashier methods
+  await click(byLabel("移除 招行信用卡"));
+  await click(button("保存支付策略"));
+  assert.deepEqual(savedPayload?.allowed_payment_methods, ["余额宝"]);
 });

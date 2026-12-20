@@ -59,8 +59,11 @@ test("desktop cashier recognizes the populated existing Alipay session", t => {
     assert.equal(action.next.tagName, "A");
 });
 
-test("disagreeing visible amounts prevent either payment amount from being authorized", t => {
-    const changed = fixture.replace('class="money">支付 9.00 元', 'class="money">支付 19.00 元');
+test("disagreeing visible amounts inside the target form prevent either payment amount from being authorized", t => {
+    const changed = fixture.replace(
+        '<span class="money">支付 9.00 元</span>',
+        '<span class="pay-amount">9.00 元</span><span class="money">支付 19.00 元</span>',
+    );
     const { poll, prepare } = paymentPage(t, changed, alipay);
     const page = poll();
     assert.equal(page.stage, "stage2_cashier");
@@ -70,14 +73,110 @@ test("disagreeing visible amounts prevent either payment amount from being autho
     }
 });
 
-test("grouped amounts must be readable and unanimous", t => {
-    const rowChanged = fixture.replace("支付 9.00 元", "1,019.00");
-    const disagreement = paymentPage(t, rowChanged.replace(">9.00 元<", ">¥9.00<"), alipay);
-    assert.equal(disagreement.poll().amount, null);
-    const agreement = paymentPage(t, rowChanged.replace(">9.00 元<", ">¥1,019.00<"), alipay);
-    assert.equal(agreement.poll().amount, 1019);
+test("grouped amounts inside target form must be readable and unanimous", t => {
+    const disagreementHtml = fixture.replace(
+        '<span class="money">支付 9.00 元</span>',
+        '<span class="pay-amount">¥9.00</span><span class="money">1,019.00</span>',
+    );
+    assert.equal(paymentPage(t, disagreementHtml, alipay).poll().amount, null);
+    const agreementHtml = fixture.replace(
+        '<span class="money">支付 9.00 元</span>',
+        '<span class="pay-amount">¥1,019.00</span><span class="money">支付 1,019.00 元</span>',
+    );
+    assert.equal(paymentPage(t, agreementHtml, alipay).poll().amount, 1019);
     const invalid = paymentPage(t, fixture.replace("支付 9.00 元", "正在计算"), alipay);
     assert.equal(invalid.poll().amount, null);
+    const badGroup = paymentPage(t, fixture.replace("支付 9.00 元", "1,23.00"), alipay);
+    assert.equal(badGroup.poll().amount, null);
+});
+
+test("target form amount 553 ignores unrelated order summary and other form amounts", t => {
+    const summaryConflict = fixture.replace("支付 9.00 元", "支付 553.00 元");
+    const summaryPage = paymentPage(t, summaryConflict, alipay);
+    const page = summaryPage.poll();
+    assert.equal(page.stage, "stage2_cashier");
+    assert.equal(page.amount, 553);
+    assert.equal(summaryPage.prepare(page, { action: "submit", amount: 9, method: "花呗" }), null);
+    const action = summaryPage.prepare(page, { action: "submit", amount: 553, method: "花呗" });
+    assert.ok(action);
+    assert.equal(action.next.tagName, "A");
+
+    const multiFormHtml =
+        '<form action="/cashier/summary"><span class="pay-amount">¥9.00</span><button>查看详情</button></form>'
+        + '<aside class="order-summary"><span class="money">9.00 元</span></aside>'
+        + summaryConflict;
+    const multiFormPage = paymentPage(t, multiFormHtml, alipay);
+    const multiSnap = multiFormPage.poll();
+    assert.equal(multiSnap.stage, "stage2_cashier");
+    assert.equal(multiSnap.amount, 553);
+    assert.ok(multiFormPage.prepare(multiSnap, { action: "submit", amount: 553, method: "花呗" }));
+});
+
+test("hidden amount nodes inside target form do not trigger false mismatch", t => {
+    const hiddenNodes =
+        '<span class="pay-amount" hidden>¥9.00</span>'
+        + '<span class="money" style="display: none">9.00 元</span>'
+        + '<span class="order-real-amount" style="visibility: hidden">¥19.00</span>'
+        + '<div style="display: none"><span class="money">29.00 元</span></div>'
+        + '<span class="money" aria-hidden="true">39.00 元</span>'
+        + '<span class="money">支付 553.00 元</span>';
+    const html = fixture.replace('<span class="money">支付 9.00 元</span>', hiddenNodes);
+    const { poll, prepare } = paymentPage(t, html, alipay);
+    const page = poll();
+    assert.equal(page.stage, "stage2_cashier");
+    assert.equal(page.amount, 553);
+    assert.ok(prepare(page, { action: "submit", amount: 553, method: "花呗" }));
+});
+
+test("thousands separator and currency formats are parsed strictly inside target form", t => {
+    for (const [text, expected] of [
+        ["¥1,553.50", 1553.5],
+        ["￥ 1,553.5", 1553.5],
+        ["RMB 1,553.50", 1553.5],
+        ["CNY 1,553.50", 1553.5],
+        ["实付 ¥1,553.50 元", 1553.5],
+        ["应付 2,000 元", 2000],
+    ]) {
+        const html = fixture.replace("支付 9.00 元", text);
+        const { poll } = paymentPage(t, html, alipay);
+        assert.equal(poll().amount, expected, text);
+    }
+});
+
+test("order-associated region fallback applies only when target form has no amount and matches orderNo", t => {
+    const noFormAmount = fixture
+        .replace('<span id="J_orderAmount">9.00 元</span>', "")
+        .replace('<span class="money">支付 9.00 元</span>', "");
+
+    // Unassociated summary outside form must NOT be trusted.
+    const unassociated = noFormAmount.replace(
+        "<h1>支付宝 我的收银台</h1>",
+        '<h1>支付宝 我的收银台</h1><span id="J_orderAmount">9.00 元</span>',
+    );
+    const unassocPage = paymentPage(t, unassociated, alipay).poll();
+    assert.equal(unassocPage.stage, null);
+    assert.equal(unassocPage.amount, null);
+
+    // Order-associated summary outside form is used, ignoring another order's summary.
+    const associated = noFormAmount.replace(
+        "<form",
+        `<section data-order-no="${otherOrder}"><span class="money">¥9.00</span></section>`
+        + `<section data-order-no="${syntheticOrder}"><span id="J_orderAmount">¥553.00</span></section><form`,
+    );
+    const assocClient = paymentPage(t, associated, alipay);
+    const assocPage = assocClient.poll(syntheticOrder);
+    assert.equal(assocPage.stage, "stage2_cashier");
+    assert.equal(assocPage.amount, 553);
+    assert.ok(assocClient.prepare(assocPage, { action: "submit", amount: 553, method: "花呗" }));
+
+    // Disagreeing amounts inside the matched order-associated region still return null for manual takeover.
+    const conflictingAssoc = associated.replace(
+        `<span id="J_orderAmount">¥553.00</span>`,
+        `<span id="J_orderAmount">¥553.00</span><span class="money">¥9.00</span>`,
+    );
+    const conflictPage = paymentPage(t, conflictingAssoc, alipay).poll(syntheticOrder);
+    assert.equal(conflictPage.stage, "stage2_cashier");
+    assert.equal(conflictPage.amount, null);
 });
 
 test("real verification controls override the no-SMS message in both observers", t => {

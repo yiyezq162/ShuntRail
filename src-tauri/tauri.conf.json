@@ -20,7 +20,7 @@
         "minHeight": 700
       }
     ],
-    "security": { "capabilities": ["main-only", "main-probes", "main-phase1", "main-phase2", "main-phase3", "main-phase4", "main-phase5"] }
+    "security": { "capabilities": ["main-only", "main-phase1", "main-phase2", "main-phase3", "main-phase4", "main-phase5"] }
   },
   "bundle": {
     "active": true,

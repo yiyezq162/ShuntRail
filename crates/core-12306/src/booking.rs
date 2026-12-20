@@ -322,6 +322,7 @@ impl Client12306 {
         train: &TrainTicket,
         selection: &PassengerSelection,
         context: &InitDcContext,
+        purpose: PurposeCode,
     ) -> Result<QueueCountResult, CoreError> {
         let date = queue_date(&train.query_date)?;
         let body = self
@@ -337,7 +338,7 @@ impl Client12306 {
                     ("fromStationTelecode", train.from_station_code.as_str()),
                     ("toStationTelecode", train.to_station_code.as_str()),
                     ("leftTicket", context.left_ticket.as_str()),
-                    ("purpose_codes", "00"),
+                    ("purpose_codes", purpose_to_official(purpose)),
                     ("train_location", context.location.as_str()),
                     ("_json_att", ""),
                     ("REPEAT_SUBMIT_TOKEN", context.repeat_token.as_str()),
@@ -363,6 +364,7 @@ impl Client12306 {
         queue: &QueueCountResult,
         capabilities: &CheckOrderResult,
         preference: &SeatPreference,
+        purpose: PurposeCode,
     ) -> Result<ConfirmQueueOutcome, CoreError> {
         let choices = choose_seats(selection, context, capabilities, preference);
         let quiet = if selection.seat == SeatType::SecondClass
@@ -379,7 +381,7 @@ impl Client12306 {
                     ("passengerTicketStr", selection.tickets.as_str()),
                     ("oldPassengerStr", selection.previous.as_str()),
                     ("randCode", ""),
-                    ("purpose_codes", "00"),
+                    ("purpose_codes", purpose_to_official(purpose)),
                     ("key_check_isChange", context.check_key.as_str()),
                     ("leftTicketStr", queue.left_ticket.as_str()),
                     ("train_location", context.location.as_str()),

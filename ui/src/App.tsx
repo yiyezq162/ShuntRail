@@ -23,15 +23,58 @@ import { TicketTable } from "./components/TicketTable";
 import { TopStatusBar } from "./components/TopStatusBar";
 import { Button } from "./components/ui/button";
 import { ToastContainer } from "./components/ui/toast";
-import { SEAT_META, trainHasAvailableSeat, trainHasWaitlist } from "./lib/seatMap";
+import { getSeatLabelZh, trainHasAvailableSeat, trainHasWaitlist } from "./lib/seatMap";
 import {
   classifyTrainType,
+  isKnownOrderIntentStatus,
+  isKnownPayPhase,
+  isKnownTaskState,
   isPayPhaseActive,
   matchesStations,
   matchesTimeWindow,
   trainRouteLabel,
 } from "./lib/utils";
 import { useAppStore } from "./store/useAppStore";
+
+const IDLE_KEEPALIVE_INTERVAL_MS = 4 * 60 * 1000;
+
+function useSingleFlightPoll(
+  enabled: boolean,
+  intervalMs: number,
+  task: () => Promise<void>,
+  maxTicks?: number,
+) {
+  const taskRef = useRef(task);
+  taskRef.current = task;
+
+  useEffect(() => {
+    if (!enabled) return;
+    let cancelled = false;
+    let timerId: number | null = null;
+    let ticks = 0;
+
+    const schedule = () => {
+      if (cancelled) return;
+      if (maxTicks !== undefined && ticks >= maxTicks) return;
+      timerId = window.setTimeout(() => {
+        timerId = null;
+        if (cancelled) return;
+        ticks += 1;
+        void Promise.resolve(taskRef.current()).finally(() => {
+          schedule();
+        });
+      }, intervalMs);
+    };
+
+    schedule();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
+      }
+    };
+  }, [enabled, intervalMs, maxTicks]);
+}
 
 export function App() {
   const isTauri = useAppStore((s) => s.isTauri);
@@ -43,6 +86,7 @@ export function App() {
   const pollStartupAndLoginStatus = useAppStore(
     (s) => s.pollStartupAndLoginStatus,
   );
+  const keepaliveSession = useAppStore((s) => s.keepaliveSession);
 
   const appStatus = useAppStore((s) => s.appStatus);
   const cdnStatus = useAppStore((s) => s.cdnStatus);
@@ -104,86 +148,89 @@ export function App() {
     [tasks],
   );
 
-  // Background 1.5s status sync while any task is actively Monitoring
-  useEffect(() => {
-    if (!isTauri || !hasMonitoringTask) return;
-    const intervalId = window.setInterval(() => {
-      void pollMonitoringState();
-    }, 1500);
-    return () => window.clearInterval(intervalId);
-  }, [isTauri, hasMonitoringTask, pollMonitoringState]);
+  // Single-flight 1.5s status sync while any task is actively Monitoring
+  useSingleFlightPoll(isTauri && hasMonitoringTask, 1500, pollMonitoringState);
 
   // The engine can expire the session even when there is no monitoring task.
-  const loggedIn = appStatus?.session.logged_in;
+  const loggedIn = appStatus?.session?.logged_in === true;
+  const maintenanceActive = Boolean(appStatus?.maintenance_notice);
+
+  useSingleFlightPoll(
+    isTauri && loggedIn && !hasMonitoringTask,
+    15000,
+    () => refreshAppStatus(true),
+  );
+
+  // Periodic 4-minute 12306 session keepalive while logged in with no monitoring tasks (#16)
+  useSingleFlightPoll(
+    isTauri && loggedIn && !hasMonitoringTask && !maintenanceActive,
+    IDLE_KEEPALIVE_INTERVAL_MS,
+    keepaliveSession,
+  );
+
   useEffect(() => {
     if (!isTauri || !loggedIn || hasMonitoringTask) return;
-    const refresh = () => void refreshAppStatus(true);
-    const intervalId = window.setInterval(refresh, 15000);
-    window.addEventListener("focus", refresh);
-    return () => {
-      window.clearInterval(intervalId);
-      window.removeEventListener("focus", refresh);
+    const onFocus = () => {
+      void refreshAppStatus(true);
+      const lastCheckedMs =
+        useAppStore.getState().appStatus?.session?.last_checked_ms;
+      if (
+        typeof lastCheckedMs === "number" &&
+        Date.now() - lastCheckedMs >= IDLE_KEEPALIVE_INTERVAL_MS
+      ) {
+        void keepaliveSession();
+      }
     };
-  }, [isTauri, loggedIn, hasMonitoringTask, refreshAppStatus]);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      window.removeEventListener("focus", onFocus);
+    };
+  }, [isTauri, loggedIn, hasMonitoringTask, refreshAppStatus, keepaliveSession]);
 
   const payPhaseActive = Boolean(
     paySession && isPayPhaseActive(paySession.phase),
   );
+  const payPhaseUnknown = Boolean(
+    paySession && !isKnownPayPhase(paySession.phase),
+  );
 
-  // Fast 800ms poll while AutoPay session is actively progressing
-  useEffect(() => {
-    if (!isTauri || !payPhaseActive) return;
-    const intervalId = window.setInterval(() => {
-      void refreshPaySessionSnapshot();
-    }, 800);
-    return () => window.clearInterval(intervalId);
-  }, [isTauri, payPhaseActive, refreshPaySessionSnapshot]);
+  // Single-flight 800ms poll while AutoPay session is actively progressing
+  useSingleFlightPoll(isTauri && payPhaseActive, 800, refreshPaySessionSnapshot);
 
-  // 1.2s poll while Pay Warmup WebView window is open
-  const payWarmupOpen = Boolean(payWarmupStatus?.window_open);
-  useEffect(() => {
-    if (!isTauri || !payWarmupOpen) return;
-    const intervalId = window.setInterval(() => {
-      void refreshPayWarmupStatus();
-    }, 1200);
-    return () => window.clearInterval(intervalId);
-  }, [isTauri, payWarmupOpen, refreshPayWarmupStatus]);
+  // Single-flight 1.2s poll while Pay Warmup WebView window is open
+  const payWarmupOpen = payWarmupStatus?.window_open === true;
+  useSingleFlightPoll(isTauri && payWarmupOpen, 1200, refreshPayWarmupStatus);
 
-  // 1.5s poll while waiting for login window auto-sync & auto-close (up to 3 min)
+  // Single-flight 1.5s poll while waiting for login window auto-sync & auto-close (up to 3 min)
   const waitingForLogin =
-    loginWaitingSinceMs !== null && !(appStatus?.session.logged_in ?? false);
-  useEffect(() => {
-    if (!isTauri || !waitingForLogin) return;
-    const intervalId = window.setInterval(() => {
-      void pollStartupAndLoginStatus();
-    }, 1500);
-    return () => window.clearInterval(intervalId);
-  }, [isTauri, waitingForLogin, pollStartupAndLoginStatus]);
+    loginWaitingSinceMs !== null && appStatus?.session?.logged_in !== true;
+  useSingleFlightPoll(
+    isTauri && waitingForLogin,
+    1500,
+    pollStartupAndLoginStatus,
+  );
 
-  // Light 2.5s startup sync while background clock sync or CDN warmup hasn't finished yet (max 60s)
+  // Light single-flight 2.5s startup sync while background clock sync or CDN warmup hasn't finished yet (max 60s)
   const needsStartupSync =
     appStatus !== null &&
-    (!appStatus.clock.synced ||
+    (appStatus.clock?.synced !== true ||
       (cdnStatus !== null && cdnStatus.total_candidates === 0));
-  const startupPollCountRef = useRef<number>(0);
 
-  useEffect(() => {
-    if (!isTauri || !needsStartupSync) return;
-    const intervalId = window.setInterval(() => {
-      startupPollCountRef.current += 1;
-      if (startupPollCountRef.current > 24) {
-        window.clearInterval(intervalId);
-        return;
-      }
-      void pollStartupAndLoginStatus();
-    }, 2500);
-    return () => window.clearInterval(intervalId);
-  }, [isTauri, needsStartupSync, pollStartupAndLoginStatus]);
+  useSingleFlightPoll(
+    isTauri && needsStartupSync,
+    2500,
+    pollStartupAndLoginStatus,
+    24,
+  );
 
   const hasUnknownProtection = useMemo(() => {
-    const taskUnknown = tasks.some((t) => t.state === "UnknownResult");
+    const taskUnknown = tasks.some(
+      (t) => t.state === "UnknownResult" || !isKnownTaskState(t.state),
+    );
     const intentUnknown = orderIntents.some(
-      (intent) => intent.status === "UnknownResult",
+      (intent) =>
+        intent.status === "UnknownResult" ||
+        !isKnownOrderIntentStatus(intent.status),
     );
     return taskUnknown || intentUnknown;
   }, [tasks, orderIntents]);
@@ -252,7 +299,7 @@ export function App() {
       <TopStatusBar />
 
       {/* Global Single Top Banner (Strict Max 1 Priority Slot) */}
-      {paySession?.phase === "TakenOver" && !paySession.banner_dismissed ? (
+      {paySession?.phase === "TakenOver" && paySession.banner_dismissed !== true ? (
         <div className="shrink-0 px-3 pt-2">
           <div
             role="alert"
@@ -375,8 +422,11 @@ export function App() {
       ) : lockedOrderTasks.length > 0 ? (
         <div className="shrink-0 px-3 pt-2 flex flex-col gap-1.5">
           {lockedOrderTasks.map((task) => {
-            const firstSeat = task.config.seat_priorities[0] ?? null;
-            const seatLabel = firstSeat ? SEAT_META[firstSeat].zh : "默认席别";
+            const seatPriorities = Array.isArray(task.config?.seat_priorities)
+              ? task.config.seat_priorities
+              : [];
+            const firstSeat = seatPriorities[0] ?? null;
+            const seatLabel = firstSeat ? getSeatLabelZh(firstSeat) : "默认席别";
             const showAbsentHint =
               lastPostPayOutcome?.status ===
                 "absent_from_unpaid_needs_verify" &&
@@ -427,7 +477,12 @@ export function App() {
                         explicit_user_selected: true,
                       })
                     }
-                    disabled={!isTauri || payActionBusy || payPhaseActive}
+                    disabled={
+                      !isTauri ||
+                      payActionBusy ||
+                      payPhaseActive ||
+                      payPhaseUnknown
+                    }
                     className="h-7"
                   >
                     <CreditCard className="h-3 w-3" />

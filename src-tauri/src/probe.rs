@@ -178,10 +178,14 @@ async fn open_login_page(
         window
     } else {
         let (width, height) = sized_centered_window_dims(app, 1240.0, 800.0);
+        let allow_local = is_loopback_http_origin(&url);
         let builder = WebviewWindowBuilder::new(app, "login", WebviewUrl::External(url))
             .title("ShuntRail Login")
             .inner_size(width, height)
-            .center();
+            .center()
+            .on_navigation(move |candidate| allows_login_navigation(candidate, allow_local))
+            .on_download(|_, _| false)
+            .on_new_window(|_, _| NewWindowResponse::Deny);
         apply_persistent_profile(builder, app, ProfileKind::Login)?
             .build()
             .map_err(|_| ProbeError("Could not create the login WebView."))?
@@ -345,6 +349,19 @@ fn is_railway_login_origin(url: &Url) -> bool {
         && url
             .host_str()
             .is_some_and(|host| is_domain_match(host, "12306.cn"))
+}
+
+fn is_loopback_http_origin(url: &Url) -> bool {
+    matches!(url.scheme(), "http" | "https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url
+            .host_str()
+            .is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1"))
+}
+
+fn allows_login_navigation(url: &Url, allow_local: bool) -> bool {
+    is_railway_login_origin(url) || (allow_local && is_loopback_http_origin(url))
 }
 
 fn is_railway_post_login_page(url: &Url) -> bool {
@@ -698,5 +715,18 @@ mod login_tests {
         *state.login_watch.lock().unwrap() = Some(new.clone());
         assert!(!state.commit_current_login(Some(&old), || panic!("stale session committed")));
         assert!(state.commit_current_login(Some(&new), || {}));
+    }
+
+    #[test]
+    fn login_webview_navigation_is_restricted_to_railway_or_explicit_loopback() {
+        let railway = Url::parse("https://kyfw.12306.cn/otn/login/init").unwrap();
+        let subdomain = Url::parse("https://passport.12306.cn/passport/login").unwrap();
+        let local = Url::parse("http://127.0.0.1:18421/login-mock").unwrap();
+        let external = Url::parse("https://example.test/login").unwrap();
+        assert!(allows_login_navigation(&railway, false));
+        assert!(allows_login_navigation(&subdomain, false));
+        assert!(!allows_login_navigation(&local, false));
+        assert!(allows_login_navigation(&local, true));
+        assert!(!allows_login_navigation(&external, true));
     }
 }

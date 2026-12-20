@@ -50,6 +50,7 @@ struct PaySessionState {
     snapshot: PaySessionSnapshot,
     stage1_submitted: bool,
     stage2_submitted: bool,
+    account_id: Option<String>,
 }
 
 impl PaySessionState {
@@ -60,6 +61,7 @@ impl PaySessionState {
                 updated_at_ms: now(),
                 ..Default::default()
             },
+            account_id: None,
             ..Default::default()
         };
     }
@@ -143,9 +145,42 @@ impl PayController {
                 updated_at_ms: now(),
                 ..Default::default()
             },
+            account_id: None,
             ..Default::default()
         };
         Ok(generation)
+    }
+
+    pub fn begin_for_account(
+        &self,
+        order_no: Option<String>,
+        mock: bool,
+        account_id: Option<String>,
+    ) -> Result<u64, String> {
+        let generation = self.begin(order_no, mock)?;
+        self.lock().account_id = account_id;
+        Ok(generation)
+    }
+
+    pub fn clear_if_account_changed(
+        &self,
+        account_id: Option<&str>,
+        window: Option<&WebviewWindow>,
+    ) -> bool {
+        let mut state = self.lock();
+        if state.account_id.is_none() || state.account_id.as_deref() == account_id {
+            return false;
+        }
+        if let Some(window) = window {
+            let _ = window.eval(KILL);
+        }
+        state.reset_to_idle();
+        self.navigation.store(OPEN, Ordering::Release);
+        drop(state);
+        if let Some(window) = window {
+            let _ = window.destroy();
+        }
+        true
     }
 
     pub fn window_created(&self) {
@@ -203,6 +238,11 @@ impl PayController {
         let mut state = self.lock();
         let snapshot = &mut state.snapshot;
         if !current(snapshot, generation) {
+            return false;
+        }
+        if !valid_transition(snapshot.phase, phase) {
+            mark_takeover(snapshot, "支付状态转换异常，请人工核对");
+            self.navigation.store(OPEN, Ordering::Release);
             return false;
         }
         snapshot.phase = phase;
@@ -356,6 +396,43 @@ impl PayController {
         let _ = bring_window_to_front_takeover(app, window);
         announce_takeover(app, &snapshot);
         snapshot
+    }
+}
+
+fn valid_transition(from: PayFlowPhase, to: PayFlowPhase) -> bool {
+    if from == to {
+        return true;
+    }
+    match from {
+        PayFlowPhase::Authorizing => {
+            matches!(
+                to,
+                PayFlowPhase::HandingOffSession | PayFlowPhase::Blocked | PayFlowPhase::Failed
+            )
+        }
+        PayFlowPhase::HandingOffSession => matches!(
+            to,
+            PayFlowPhase::Stage1Account
+                | PayFlowPhase::HandingOffSession
+                | PayFlowPhase::Blocked
+                | PayFlowPhase::Failed
+        ),
+        PayFlowPhase::Stage1Account => {
+            matches!(
+                to,
+                PayFlowPhase::Stage2Cashier | PayFlowPhase::Blocked | PayFlowPhase::Failed
+            )
+        }
+        PayFlowPhase::Stage2Cashier => matches!(
+            to,
+            PayFlowPhase::Stage2Submitted | PayFlowPhase::Blocked | PayFlowPhase::Failed
+        ),
+        PayFlowPhase::Stage2Submitted => matches!(
+            to,
+            PayFlowPhase::PostPayVerifying | PayFlowPhase::Blocked | PayFlowPhase::Failed
+        ),
+        PayFlowPhase::PostPayVerifying => matches!(to, PayFlowPhase::PaidConfirmed),
+        _ => false,
     }
 }
 
@@ -1159,6 +1236,7 @@ mod tests {
     fn submissions_are_one_shot_and_late_sms_can_take_over() {
         let controller = PayController::default();
         let generation = controller.begin(None, true).unwrap();
+        assert!(controller.update(generation, PayFlowPhase::HandingOffSession, "测试"));
         assert!(controller.update(generation, PayFlowPhase::Stage1Account, "测试"));
         assert!(controller.latch_submission(generation, Action::Account));
         assert!(!controller.latch_submission(generation, Action::Account));
@@ -1177,6 +1255,7 @@ mod tests {
         );
         assert!(!controller.latch_submission(generation, Action::Submit));
         let fresh = controller.begin(None, true).unwrap();
+        assert!(controller.update(fresh, PayFlowPhase::HandingOffSession, "测试"));
         assert!(controller.update(fresh, PayFlowPhase::Stage1Account, "测试"));
         assert!(controller.latch_submission(fresh, Action::Account));
     }
@@ -1185,6 +1264,7 @@ mod tests {
     fn takeover_invalidates_the_generation_and_cannot_be_restarted_on_the_same_window() {
         let controller = PayController::default();
         let generation = controller.begin(None, true).unwrap();
+        assert!(controller.update(generation, PayFlowPhase::HandingOffSession, "测试"));
         assert!(controller.update(generation, PayFlowPhase::Stage1Account, "测试"));
         assert!(current(&controller.lock().snapshot, generation));
         controller.window_created();
