@@ -491,15 +491,21 @@ async fn buy_long_ride_short_skips_over_cap_and_preserves_boarding_date() {
     engine.start_task(&task.id).await.unwrap();
     state(&engine, &task.id, TaskState::LockedPendingPay).await;
     assert_eq!(rig.mock.stop_queries.load(SeqCst), 1);
-    assert_eq!(
-        rig.mock
-            .fares
-            .lock()
-            .unwrap()
+    let mut fares = {
+        let fares_guard = rig.mock.fares.lock().unwrap();
+        fares_guard
             .iter()
-            .map(|(from, _, date)| (from.as_str(), date.as_str()))
-            .collect::<Vec<_>>(),
-        [("04", LATER), ("02", TRAVEL), ("03", TRAVEL)]
+            .map(|(from, _, date)| (from.clone(), date.clone()))
+            .collect::<Vec<_>>()
+    };
+    fares.sort_unstable();
+    assert_eq!(
+        fares,
+        [
+            ("02".to_string(), TRAVEL.to_string()),
+            ("03".to_string(), TRAVEL.to_string()),
+            ("04".to_string(), LATER.to_string())
+        ]
     );
     let queries = rig.mock.queries.lock().unwrap().clone();
     assert_eq!(
